@@ -30,6 +30,7 @@ public class CrossSdkScenarioMatchersTest {
     public void jsonTypesStayDistinct() throws IOException {
         assertFalse(CrossSdkScenariosTest.matches(json("true"), json("1")));
         assertFalse(CrossSdkScenariosTest.matches(json("\"1\""), json("1")));
+        assertFalse(CrossSdkScenariosTest.matches(json("1"), json("\"1\"")));
         assertFalse(CrossSdkScenariosTest.matches(json("null"), json("\"\"")));
     }
 
@@ -77,6 +78,7 @@ public class CrossSdkScenarioMatchersTest {
     public void sameShapeRejectsAnotherArrayLengthOrType() throws IOException {
         assertShapeFails(json("{\"u\":[1,2]}"), json("{\"u\":[1]}"));
         assertShapeFails(json("{\"u\":{}}"), json("{\"u\":[]}"));
+        assertShapeFails(json("{\"u\":[]}"), json("{\"u\":{}}"));
         assertShapeFails(json("{\"u\":[]}"), json("{\"u\":1}"));
     }
 
