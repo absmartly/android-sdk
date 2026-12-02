@@ -14,7 +14,7 @@ For the full core API reference, please refer to the [Java SDK documentation](ht
 
 ## Compatibility
 
-The A/B Smartly Android SDK is compatible with Android 7.0 and later (API level 24+). It is built and tested against Android 14, 15 and 16 (API levels 34-36), and apps that use it can target API level 36.
+The A/B Smartly Android SDK is compatible with Android 7.0 and later (API level 24+). It is compiled against Android 16 (API level 36), its unit tests run under Robolectric on API levels 24, 34, 35 and 36, and apps that use it can target API level 36.
 
 The SDK declares the `android.permission.INTERNET` permission in its own manifest, and the Android build merges it into your app's manifest, so you do not need to add it yourself.
 
@@ -70,10 +70,11 @@ Use an `https://` endpoint. Android blocks cleartext (`http://`) traffic for app
 
 #### Auto Backup
 
-The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this file, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add a rule to your backup configuration (`android:fullBackupContent` for Android 11 and earlier, `android:dataExtractionRules` for Android 12 and later):
+The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add these rules to your backup configuration: in `android:fullBackupContent` for Android 11 and earlier, and in both the `<cloud-backup>` and `<device-transfer>` sections of `android:dataExtractionRules` for Android 12 and later. The second rule covers SQLite's journal file.
 
 ```xml
 <exclude domain="database" path="absmartly.db" />
+<exclude domain="database" path="absmartly.db-journal" />
 ```
 
 ## Getting Started
@@ -824,7 +825,7 @@ public class MainActivity extends AppCompatActivity {
 
 ## Cross-SDK Scenarios
 
-`CrossSdkScenariosTest` replays the holdout scenarios (203-227), the assignment-rule, semver, audience re-evaluation, system-attribute and X-Agent scenarios (230-253 and 300-323) and the switchback scenarios (400-425) from [cross-sdk-tests](https://github.com/absmartly/cross-sdk-tests) against `ABSmartlyAndroid`. The switchback golden-vector scenarios (400-405) call the core's switchback assignment functions directly, as the Java wrapper does. The scenario files are vendored in `android-sdk/src/test/resources/cross-sdk/`, each with the cross-sdk-tests commit it was copied from, and CI checks them against that commit (`.github/scripts/check_cross_sdk_scenarios.py`).
+`CrossSdkScenariosTest` replays the holdout scenarios (203-227), the assignment-rule, semver, audience re-evaluation, system-attribute and X-Agent scenarios (230-253 and 300-332) and the switchback scenarios (400-425) from [cross-sdk-tests](https://github.com/absmartly/cross-sdk-tests) against `ABSmartlyAndroid`. The switchback golden-vector scenarios (400-405) call the core's switchback assignment functions directly, as the Java wrapper does. The scenario files are vendored in `android-sdk/src/test/resources/cross-sdk/`, each with the cross-sdk-tests commit it was copied from, and CI checks them against that commit (`.github/scripts/check_cross_sdk_scenarios.py`).
 
 ## Android-Specific Components
 

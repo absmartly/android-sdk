@@ -16,7 +16,7 @@ The notes below compare this release with `main` before it, which built against 
 - The SDK is compiled against and targets Android 16 (`compileSdk` and `targetSdk` 36, from 34). A library's `targetSdk` does not apply to your app, and the AAR does not require a minimum `compileSdk` from your app. Apps that use the SDK can target API 36, which Google Play requires for new apps and updates from 31 August 2026.
 - The SDK's manifest declares `android.permission.INTERNET`, so the Android build merges it into your app's manifest. Apps no longer need to declare it themselves (declaring it as well is harmless).
 - Built with Android Gradle Plugin 8.13.2 and Gradle 8.14.8 (from 8.2.2 and 8.5). Building the SDK itself needs JDK 17 or later, and JDK 21 to run its unit tests on Android 16. This does not affect apps that use the SDK.
-- The unit tests run on Android 14, 15 and 16 (API 34, 35 and 36) under Robolectric 4.18.1, instead of on API 33 only.
+- The unit tests run on Android 7.0, 14, 15 and 16 (API 24, 34, 35 and 36) under Robolectric 4.18.1, instead of on API 33 only. The cross-SDK scenarios are pinned to one cross-sdk-tests commit and include the assignment-rule and semver scenarios 324-332.
 
 ### Known issue
 
@@ -30,7 +30,7 @@ The notes below compare this release with `main` before it, which built against 
 - `androidx.appcompat:appcompat`, `com.google.android.material:material` and `org.conscrypt:conscrypt-android` are no longer dependencies. The SDK never used them. Who moves: apps that used them only through this SDK must declare them themselves. The platform's security provider works on every supported Android version; to use Conscrypt anyway, add it and pass `Conscrypt.newProvider()` to `ABSmartlyAndroid.Builder.securityProvider`.
 - The SDK classes are compiled for Java 8 (class version 52) instead of main's Java 6 setting, which the JDK 17 toolchain that Android Gradle Plugin 8 requires can no longer compile. They use no lambdas or other features that need desugaring, and Android builds dex Java 8 class files at every supported API level, so apps need no change.
 - `jackson-databind` is 2.13.5, the last line that works below Android API 26 (2.14 and later call `Constructor.getParameterCount()`, which API 24 and 25 lack). `core-api` 1.10.0 itself brings 2.13.4.2.
-- `androidx.annotation:annotation` is 1.11.0 (from 1.7.1).
+- `androidx.annotation:annotation` 1.11.0 (from 1.7.1) is a compile-time dependency only. Its annotations are not read at run time, so it no longer reaches your app, and neither does the `kotlin-stdlib` it depends on (1.7.1 brought `kotlin-stdlib` 1.7.10 into apps). Who moves: apps that used `androidx.annotation` or `kotlin-stdlib` only through this SDK must declare them themselves.
 
 ### Added
 

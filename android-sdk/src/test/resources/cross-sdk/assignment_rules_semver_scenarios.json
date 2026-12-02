@@ -1,6 +1,6 @@
 {
- "source": "absmartly/cross-sdk-tests test_scenarios_complete.json, scenarios 230-253 and 300-323",
- "commit": "53aa63a7820094f78d0d0c6b46daff9452a8bb61",
+ "source": "absmartly/cross-sdk-tests test_scenarios_complete.json, scenarios 230-253 and 300-332",
+ "commit": "d171c9356ab6d41e29c2385b8eec343c88a7d8e4",
  "scenarios": [
   {
    "name": "230 - Custom Assignment Rules - Matching Assign Rule Wins And Flags ruleOverride",
@@ -5223,7 +5223,7 @@
   },
   {
    "name": "309 - Assignment Rules - Split Rule Exposed Without Its Unit Stays Pinned After The Unit Is Set",
-   "description": "The split rule matches without its unit and treatment() exposes the no-unit result (variant 0). Setting the unit afterwards does not move the user: treatment still returns 0 and no second exposure is queued. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "description": "The split rule matches without its unit and treatment() exposes the no-unit result (variant 0). Setting the unit and then an attribute (which re-evaluates the assignment) does not move the user: treatment still returns 0 and no second exposure is queued. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
    "contextData": {
     "experiments": [
      {
@@ -5331,6 +5331,17 @@
      "params": {
       "unitType": "session_id",
       "uid": "late-unit-1"
+     },
+     "expect": {
+      "result": null,
+      "events": []
+     }
+    },
+    {
+     "action": "attribute",
+     "params": {
+      "name": "x",
+      "value": "y"
      },
      "expect": {
       "result": null,
@@ -9940,6 +9951,1837 @@
    ],
    "requires": [
     "clientAcceptsBlankApplication"
+   ]
+  },
+  {
+   "name": "324 - Assignment Rules - Rule Conditions Read The Configured Application And Environment",
+   "description": "With client application 'sysattr-app' and environment 'sysattr-env' and no user attributes, a rule conditioned on environment and a rule conditioned on application both match (variant 0, ruleOverride:true); an SDK that evaluates rule conditions on user attributes only gives the normal variant 1. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 480,
+      "name": "exp_rules_sys_env",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"environment-sysattr-env\",\"type\":\"assign\",\"variant\":0,\"conditions\":{\"eq\":[{\"var\":\"environment\"},{\"value\":\"sysattr-env\"}]}}]}"
+     },
+     {
+      "id": 481,
+      "name": "exp_rules_sys_app",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"application-sysattr-app\",\"type\":\"assign\",\"variant\":0,\"conditions\":{\"eq\":[{\"var\":\"application\"},{\"value\":\"sysattr-app\"}]}}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      },
+      "client": {
+       "application": "sysattr-app",
+       "environment": "sysattr-env"
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 480,
+           "name": "exp_rules_sys_env"
+          },
+          {
+           "id": 481,
+           "name": "exp_rules_sys_app"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_sys_env"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 480,
+         "name": "exp_rules_sys_env",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_sys_app"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 481,
+         "name": "exp_rules_sys_app",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 2,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "325 - Assignment Rules - A User-Set Environment Overrides The Configured One In Rule Conditions",
+   "description": "With client environment 'sysattr-env', the user sets attribute environment 'user-env': a rule conditioned on the configured name no longer matches (normal variant 1, ruleOverride:false) and a rule conditioned on the user value matches (variant 0, ruleOverride:true). Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 482,
+      "name": "exp_rules_sys_env_cfg",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"environment-sysattr-env\",\"type\":\"assign\",\"variant\":0,\"conditions\":{\"eq\":[{\"var\":\"environment\"},{\"value\":\"sysattr-env\"}]}}]}"
+     },
+     {
+      "id": 483,
+      "name": "exp_rules_sys_env_user",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"environment-user-env\",\"type\":\"assign\",\"variant\":0,\"conditions\":{\"eq\":[{\"var\":\"environment\"},{\"value\":\"user-env\"}]}}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      },
+      "client": {
+       "application": "sysattr-app",
+       "environment": "sysattr-env"
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 482,
+           "name": "exp_rules_sys_env_cfg"
+          },
+          {
+           "id": 483,
+           "name": "exp_rules_sys_env_user"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "attribute",
+     "params": {
+      "name": "environment",
+      "value": "user-env"
+     },
+     "expect": {
+      "result": null,
+      "events": []
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_sys_env_cfg"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 482,
+         "name": "exp_rules_sys_env_cfg",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_sys_env_user"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 483,
+         "name": "exp_rules_sys_env_user",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 2,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "326 - Assignment Rules - Rule Environment Scope Uses The Configured Environment, Not A User-Set One",
+   "description": "With client environment 'sysattr-env', the user sets attribute environment 'user-env'. A rule scoped to environments ['user-env'] is skipped (normal variant 1, ruleOverride:false) and a rule scoped to the configured environment still matches (variant 0, ruleOverride:true): a user attribute overrides conditions, never the scope. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 484,
+      "name": "exp_rules_scope_user",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"user-scope\",\"type\":\"assign\",\"variant\":0,\"environments\":[\"user-env\"]}]}"
+     },
+     {
+      "id": 485,
+      "name": "exp_rules_scope_cfg",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"cfg-scope\",\"type\":\"assign\",\"variant\":0,\"environments\":[\"sysattr-env\"]}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      },
+      "client": {
+       "application": "sysattr-app",
+       "environment": "sysattr-env"
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 484,
+           "name": "exp_rules_scope_user"
+          },
+          {
+           "id": 485,
+           "name": "exp_rules_scope_cfg"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "attribute",
+     "params": {
+      "name": "environment",
+      "value": "user-env"
+     },
+     "expect": {
+      "result": null,
+      "events": []
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_scope_user"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 484,
+         "name": "exp_rules_scope_user",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_scope_cfg"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 485,
+         "name": "exp_rules_scope_cfg",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 2,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "327 - Assignment Rules - Split Percentages Parse A Numeric Prefix Like parseFloat",
+   "description": "'0abc/100' parses as 0/100 (parseFloat reads the numeric prefix), so the split rule is valid and assigns variant 1 with ruleOverride:true; a parser that rejects trailing text skips it and the fallback rule assigns variant 0. 'abc/100' has no numeric prefix, so it is invalid (NaN) and the fallback assigns variant 0; a parser that maps garbage to 0 (atof, to_f) accepts it as 0/100 and assigns variant 1. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 486,
+      "name": "exp_rules_parse_prefix",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"prefix\",\"type\":\"split\",\"percentages\":\"0abc/100\"},{\"name\":\"fallback\",\"type\":\"assign\",\"variant\":0}]}"
+     },
+     {
+      "id": 496,
+      "name": "exp_rules_parse_nan",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"nan\",\"type\":\"split\",\"percentages\":\"abc/100\"},{\"name\":\"fallback\",\"type\":\"assign\",\"variant\":0}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 486,
+           "name": "exp_rules_parse_prefix"
+          },
+          {
+           "id": 496,
+           "name": "exp_rules_parse_nan"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_parse_prefix"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 486,
+         "name": "exp_rules_parse_prefix",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_parse_nan"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 496,
+         "name": "exp_rules_parse_nan",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 2,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "328 - Assignment Rules - Unknown Rule Types And Malformed Rule Fields Are Skipped For The Next Rule",
+   "description": "A rule of an unknown type ('pin', carrying a variant), an assign rule with a fractional variant (1.5), and a rule whose environments is a string rather than a list are each skipped, and the next rule (assign variant 0) wins with ruleOverride:true. The string scope names the configured environment, so an SDK that accepted it as a one-item list would match it. A future rule type must never be served as an assign rule. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 487,
+      "name": "exp_rules_skip_unknown_type",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"future\",\"type\":\"pin\",\"variant\":1},{\"name\":\"fallback\",\"type\":\"assign\",\"variant\":0}]}"
+     },
+     {
+      "id": 488,
+      "name": "exp_rules_skip_fractional_variant",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"fraction\",\"type\":\"assign\",\"variant\":1.5},{\"name\":\"fallback\",\"type\":\"assign\",\"variant\":0}]}"
+     },
+     {
+      "id": 489,
+      "name": "exp_rules_skip_string_environments",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"scoped\",\"type\":\"assign\",\"variant\":1,\"environments\":\"parity-env\"},{\"name\":\"fallback\",\"type\":\"assign\",\"variant\":0}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      },
+      "client": {
+       "application": "parity-app",
+       "environment": "parity-env"
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 487,
+           "name": "exp_rules_skip_unknown_type"
+          },
+          {
+           "id": 488,
+           "name": "exp_rules_skip_fractional_variant"
+          },
+          {
+           "id": 489,
+           "name": "exp_rules_skip_string_environments"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_skip_unknown_type"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 487,
+         "name": "exp_rules_skip_unknown_type",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_skip_fractional_variant"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 488,
+         "name": "exp_rules_skip_fractional_variant",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_skip_string_environments"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 489,
+         "name": "exp_rules_skip_string_environments",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 3,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "329 - Assignment Rules - A Rule Changed Or Removed On Refresh Re-Resolves The Assignment",
+   "description": "Both experiments start with a matching assign-0 rule (variant 0, ruleOverride:true). A refresh changes the first experiment's rule to one whose condition no longer matches and removes the second experiment's rules: each now gets its normal variant 1 with a fresh exposure (ruleOverride:false) instead of the stale rule variant. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 492,
+      "name": "exp_rules_refresh_changed",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"a\",\"type\":\"assign\",\"variant\":0}]}"
+     },
+     {
+      "id": 493,
+      "name": "exp_rules_refresh_dropped",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"a\",\"type\":\"assign\",\"variant\":0}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 492,
+           "name": "exp_rules_refresh_changed"
+          },
+          {
+           "id": 493,
+           "name": "exp_rules_refresh_dropped"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_refresh_changed"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 492,
+         "name": "exp_rules_refresh_changed",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_refresh_dropped"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 493,
+         "name": "exp_rules_refresh_dropped",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "refresh",
+     "params": {
+      "newData": {
+       "experiments": [
+        {
+         "id": 492,
+         "name": "exp_rules_refresh_changed",
+         "iteration": 1,
+         "unitType": "session_id",
+         "seedHi": 0,
+         "seedLo": 0,
+         "split": [
+          0.0,
+          1.0
+         ],
+         "trafficSeedHi": 0,
+         "trafficSeedLo": 0,
+         "trafficSplit": [
+          0,
+          1
+         ],
+         "fullOnVariant": 0,
+         "applications": [
+          {
+           "name": "website"
+          }
+         ],
+         "variants": [
+          {
+           "name": "A",
+           "config": null
+          },
+          {
+           "name": "B",
+           "config": null
+          }
+         ],
+         "audience": null,
+         "audienceStrict": false,
+         "customFieldValues": null,
+         "assignmentRules": "{\"rules\":[{\"name\":\"a\",\"type\":\"assign\",\"variant\":0,\"conditions\":{\"eq\":[{\"var\":\"country\"},{\"value\":\"US\"}]}}]}"
+        },
+        {
+         "id": 493,
+         "name": "exp_rules_refresh_dropped",
+         "iteration": 1,
+         "unitType": "session_id",
+         "seedHi": 0,
+         "seedLo": 0,
+         "split": [
+          0.0,
+          1.0
+         ],
+         "trafficSeedHi": 0,
+         "trafficSeedLo": 0,
+         "trafficSplit": [
+          0,
+          1
+         ],
+         "fullOnVariant": 0,
+         "applications": [
+          {
+           "name": "website"
+          }
+         ],
+         "variants": [
+          {
+           "name": "A",
+           "config": null
+          },
+          {
+           "name": "B",
+           "config": null
+          }
+         ],
+         "audience": null,
+         "audienceStrict": false,
+         "customFieldValues": null
+        }
+       ]
+      }
+     },
+     "expect": {
+      "result": null,
+      "events": [
+       {
+        "type": "refresh",
+        "data": {
+         "experiments": [
+          {
+           "id": 492,
+           "name": "exp_rules_refresh_changed"
+          },
+          {
+           "id": 493,
+           "name": "exp_rules_refresh_dropped"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_refresh_changed"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 492,
+         "name": "exp_rules_refresh_changed",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_refresh_dropped"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 493,
+         "name": "exp_rules_refresh_dropped",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 4,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "330 - Assignment Rules - Invalid Assignment Rules JSON Stays Isolated To Its Experiment",
+   "description": "An experiment whose assignmentRules is not valid JSON gets its normal assignment (variant 1, ruleOverride:false), and the next experiment's valid assign-0 rule still applies: one bad rules string never fails the context or other experiments. Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 494,
+      "name": "exp_rules_invalid_json",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{not json"
+     },
+     {
+      "id": 495,
+      "name": "exp_rules_after_invalid",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": null,
+      "audienceStrict": false,
+      "customFieldValues": null,
+      "assignmentRules": "{\"rules\":[{\"name\":\"a\",\"type\":\"assign\",\"variant\":0}]}"
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 494,
+           "name": "exp_rules_invalid_json"
+          },
+          {
+           "id": 495,
+           "name": "exp_rules_after_invalid"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_invalid_json"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 494,
+         "name": "exp_rules_invalid_json",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_rules_after_invalid"
+     },
+     "expect": {
+      "result": 0,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 495,
+         "name": "exp_rules_after_invalid",
+         "unit": "session_id",
+         "variant": 0,
+         "assigned": false,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false,
+         "ruleOverride": true
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 2,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "assignmentRules"
+   ]
+  },
+  {
+   "name": "331 - Semver Comparison - Leading Zeros In Numeric Identifiers Are Ignored",
+   "description": "Leading zeros in a numeric identifier are ignored, so 01.0.0 equals 1.0.0. Cases, in order: semver_eq(\"01.0.0\", \"1.0.0\"). Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 550,
+      "name": "exp_semver_550",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": "{\"filter\":[{\"semver_eq\":[{\"var\":\"v0\"},{\"value\":\"1.0.0\"}]}]}",
+      "audienceStrict": true,
+      "customFieldValues": null,
+      "assignmentRules": null
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 550,
+           "name": "exp_semver_550"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "attribute",
+     "params": {
+      "name": "v0",
+      "value": "01.0.0"
+     },
+     "expect": {
+      "result": null,
+      "events": []
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_semver_550"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 550,
+         "name": "exp_semver_550",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 1,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "semverOperators"
+   ]
+  },
+  {
+   "name": "332 - Semver Comparison - A Numeric Operand Compares As Its Fixed-Point String",
+   "description": "A numeric attribute is converted like JS toFixed(15) with trailing zeros trimmed, so 1e-7 equals 0.0000001 (not '1E-07'). Cases, in order: semver_eq(1e-07, \"0.0000001\"). Expected results recorded from @absmartly/javascript-sdk 1.14.0 (javascript-sdk#68).",
+   "contextData": {
+    "experiments": [
+     {
+      "id": 551,
+      "name": "exp_semver_551",
+      "iteration": 1,
+      "unitType": "session_id",
+      "seedHi": 0,
+      "seedLo": 0,
+      "split": [
+       0.0,
+       1.0
+      ],
+      "trafficSeedHi": 0,
+      "trafficSeedLo": 0,
+      "trafficSplit": [
+       0,
+       1
+      ],
+      "fullOnVariant": 0,
+      "applications": [
+       {
+        "name": "website"
+       }
+      ],
+      "variants": [
+       {
+        "name": "A",
+        "config": null
+       },
+       {
+        "name": "B",
+        "config": null
+       }
+      ],
+      "audience": "{\"filter\":[{\"semver_eq\":[{\"var\":\"v0\"},{\"value\":\"0.0000001\"}]}]}",
+      "audienceStrict": true,
+      "customFieldValues": null,
+      "assignmentRules": null
+     }
+    ]
+   },
+   "steps": [
+    {
+     "action": "createContextWith",
+     "params": {
+      "units": {
+       "session_id": "svk-unit-1"
+      },
+      "options": {
+       "publishDelay": -1,
+       "refreshPeriod": 0
+      }
+     },
+     "expect": {
+      "result": {
+       "ready": true,
+       "failed": false,
+       "finalized": false
+      },
+      "events": [
+       {
+        "type": "ready",
+        "data": {
+         "experiments": [
+          {
+           "id": 551,
+           "name": "exp_semver_551"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "attribute",
+     "params": {
+      "name": "v0",
+      "value": 1e-07
+     },
+     "expect": {
+      "result": null,
+      "events": []
+     }
+    },
+    {
+     "action": "treatment",
+     "params": {
+      "experimentName": "exp_semver_551"
+     },
+     "expect": {
+      "result": 1,
+      "events": [
+       {
+        "type": "exposure",
+        "data": {
+         "id": 551,
+         "name": "exp_semver_551",
+         "unit": "session_id",
+         "variant": 1,
+         "assigned": true,
+         "eligible": true,
+         "overridden": false,
+         "fullOn": false,
+         "custom": false,
+         "audienceMismatch": false
+        }
+       }
+      ]
+     }
+    },
+    {
+     "action": "pending",
+     "params": {},
+     "expect": {
+      "result": 1,
+      "events": []
+     }
+    }
+   ],
+   "requires": [
+    "semverOperators",
+    "semverNumericOperands"
    ]
   }
  ]

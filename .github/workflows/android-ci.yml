@@ -51,6 +51,10 @@ jobs:
       - name: Assemble release
         run: ./gradlew :android-sdk:assembleRelease --no-daemon --stacktrace
 
+      # No emulator runs the instrumented test; this checks that its APK still packages.
+      - name: Assemble instrumented test APK
+        run: ./gradlew :android-sdk:assembleDebugAndroidTest --no-daemon --stacktrace
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4

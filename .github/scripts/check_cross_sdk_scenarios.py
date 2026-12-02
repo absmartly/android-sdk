@@ -15,7 +15,7 @@ DIRECTORY = "android-sdk/src/test/resources/cross-sdk/"
 URL = "https://api.github.com/repos/absmartly/cross-sdk-tests/contents/test_scenarios_complete.json?ref={commit}"
 
 FIXTURES = {
-    "assignment_rules_semver_scenarios.json": ((230, 253), (300, 323)),
+    "assignment_rules_semver_scenarios.json": ((230, 253), (300, 332)),
     "holdout_scenarios.json": ((203, 227),),
     "switchback_scenarios.json": ((400, 425),),
 }
@@ -89,8 +89,11 @@ def main(argv):
     if len(argv) != 1:
         print(USAGE % (argv[0], ", ".join(FIXTURES)), file=sys.stderr)
         return 2
+    unchecked = sorted(set(n for n in os.listdir(DIRECTORY) if n.endswith(".json")) - set(FIXTURES))
+    for name in unchecked:
+        print("%s: vendored fixture has no entry in FIXTURES, so it is never checked" % name)
     results = [check(name) for name in FIXTURES]
-    return 0 if all(results) else 1
+    return 0 if all(results) and not unchecked else 1
 
 
 if __name__ == "__main__":

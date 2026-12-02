@@ -41,7 +41,7 @@ import static org.junit.Assert.fail;
 
 /**
  * Replays the cross-SDK assignment-rule, semver, audience re-evaluation, system-attribute and
- * X-Agent scenarios (230-253 and 300-323 of absmartly/cross-sdk-tests), the holdout scenarios
+ * X-Agent scenarios (230-253 and 300-332 of absmartly/cross-sdk-tests), the holdout scenarios
  * (203-227) and the switchback scenarios (400-425) against ABSmartlyAndroid. The fixtures are
  * pinned copies; CI checks each against the upstream file at its recorded commit.
  *

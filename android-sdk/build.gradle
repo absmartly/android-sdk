@@ -64,7 +64,11 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.annotation:annotation:1.11.0'
+    // Nullability annotations for the compiler and IDEs, with CLASS retention: nothing reads them
+    // at run time, so apps do not need them. As an implementation dependency, annotation 1.11.0
+    // would add kotlin-stdlib 2.1 to every app, which apps on Kotlin below 2.0 cannot compile with.
+    compileOnly 'androidx.annotation:annotation:1.11.0'
+    testCompileOnly 'androidx.annotation:annotation:1.11.0'
 
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.robolectric:robolectric:4.18.1'
