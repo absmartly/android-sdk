@@ -17,6 +17,7 @@ URL = "https://api.github.com/repos/absmartly/cross-sdk-tests/contents/test_scen
 FIXTURES = {
     "assignment_rules_semver_scenarios.json": ((230, 253), (300, 323)),
     "holdout_scenarios.json": ((203, 227),),
+    "switchback_scenarios.json": ((400, 425),),
 }
 
 
