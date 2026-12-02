@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
@@ -65,14 +66,20 @@ public class PlatformContractTest {
     @Test
     public void consumerRulesKeepModelsAndSilenceOptionalClasses() throws IOException {
         // Gradle runs unit tests from the module directory.
-        final List<String> rules = Files.readAllLines(new File("consumer-proguard-rules.pro").toPath(),
-                StandardCharsets.UTF_8);
+        final List<String> rules = new ArrayList<>();
+        for (final String line : Files.readAllLines(new File("consumer-proguard-rules.pro").toPath(),
+                StandardCharsets.UTF_8)) {
+            rules.add(line.trim());
+        }
         for (final String rule : new String[]{
                 "-keepattributes *Annotation*",
                 "-keep class com.absmartly.sdk.json.** { *; }",
                 "-keep class com.fasterxml.jackson.** { *; }",
                 "-dontwarn java.beans.ConstructorProperties",
                 "-dontwarn java.beans.Transient",
+                "-keepclassmembers class * {",
+                "@com.fasterxml.jackson.annotation.* <fields>;",
+                "@com.fasterxml.jackson.annotation.* <methods>;",
                 "-dontwarn org.conscrypt.Conscrypt",
                 "-dontwarn org.ietf.jgss.**",
                 "-dontwarn org.slf4j.impl.StaticLoggerBinder"}) {
