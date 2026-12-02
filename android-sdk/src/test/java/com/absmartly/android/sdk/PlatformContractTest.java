@@ -77,13 +77,16 @@ public class PlatformContractTest {
                 "-keep class com.fasterxml.jackson.** { *; }",
                 "-dontwarn java.beans.ConstructorProperties",
                 "-dontwarn java.beans.Transient",
-                "-keepclassmembers class * {",
-                "@com.fasterxml.jackson.annotation.* <fields>;",
-                "@com.fasterxml.jackson.annotation.* <methods>;",
                 "-dontwarn org.conscrypt.Conscrypt",
                 "-dontwarn org.ietf.jgss.**",
                 "-dontwarn org.slf4j.impl.StaticLoggerBinder"}) {
             assertTrue(rule, rules.contains(rule));
         }
+        // A multi-line rule: checked as a whole, so a missing brace fails too.
+        final String keepAnnotatedMembers = "-keepclassmembers class * {\n"
+                + "@com.fasterxml.jackson.annotation.* <fields>;\n"
+                + "@com.fasterxml.jackson.annotation.* <methods>;\n"
+                + "}";
+        assertTrue(keepAnnotatedMembers, String.join("\n", rules).contains(keepAnnotatedMembers));
     }
 }

@@ -125,6 +125,11 @@ tasks.named('check') {
     dependsOn 'checkConsumerProguardRules'
 }
 
+// PlatformContractTest reads the consumer rules from the source file, so a changed rule reruns it.
+tasks.withType(Test).configureEach {
+    inputs.file('consumer-proguard-rules.pro').withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 afterEvaluate {
     publishing {
         publications {
