@@ -43,6 +43,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
+    // Packages the instrumented-test APK only; a library's packaging options do not reach apps.
+    // httpclient5, httpcore5 and httpcore5-h2 each ship a META-INF/DEPENDENCIES file.
+    packaging {
+        resources {
+            excludes += ['META-INF/DEPENDENCIES']
+        }
+    }
     testOptions {
         unitTests {
             includeAndroidResources = true
