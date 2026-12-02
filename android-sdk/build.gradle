@@ -93,31 +93,32 @@ task ship() {
     dependsOn('publish')
 }
 
-// The consumer rules reach apps only through the proguard.txt packaged in the AAR, so check the
-// packaged file rather than the source one.
+// The consumer rules reach apps only through the proguard.txt packaged in the AAR, so check that
+// the packaged file holds every rule of consumer-proguard-rules.pro.
 tasks.register('checkConsumerProguardRules') {
-    def aar = layout.buildDirectory.file('outputs/aar/android-sdk-release.aar')
-    dependsOn 'bundleReleaseAar'
+    def aar = tasks.named('bundleReleaseAar').flatMap { it.archiveFile }
+    def source = layout.projectDirectory.file('consumer-proguard-rules.pro')
+    def marker = layout.buildDirectory.file('checkConsumerProguardRules/ok')
     inputs.file(aar)
+    inputs.file(source)
+    outputs.file(marker)
     doLast {
+        def rules = { String text -> text.readLines()*.trim().findAll { it && !it.startsWith('#') } }
+        def expected = rules(source.asFile.getText('UTF-8'))
         def zip = new java.util.zip.ZipFile(aar.get().asFile)
         try {
             def entry = zip.getEntry('proguard.txt')
             if (entry == null) {
                 throw new GradleException('The release AAR has no proguard.txt (consumerProguardFiles)')
             }
-            def rules = zip.getInputStream(entry).getText('UTF-8').readLines()*.trim()
-            ['-keep class com.absmartly.sdk.json.** { *; }',
-             '-dontwarn org.conscrypt.Conscrypt',
-             '-dontwarn org.ietf.jgss.**',
-             '-dontwarn org.slf4j.impl.StaticLoggerBinder'].each { rule ->
-                if (!rules.contains(rule)) {
-                    throw new GradleException("The release AAR's proguard.txt is missing: ${rule}")
-                }
+            def missing = expected - rules(zip.getInputStream(entry).getText('UTF-8'))
+            if (missing) {
+                throw new GradleException("The release AAR's proguard.txt is missing: ${missing}")
             }
         } finally {
             zip.close()
         }
+        marker.get().asFile.text = "${expected.size()} rules\n"
     }
 }
 tasks.named('check') {

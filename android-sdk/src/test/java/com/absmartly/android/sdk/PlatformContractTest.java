@@ -58,15 +58,21 @@ public class PlatformContractTest {
         assertEquals("24,34,35,36", properties.getProperty("sdk"));
     }
 
-    // Without these, a minified app fails R8 with "Missing class" for optional dependencies of
-    // httpclient5 and slf4j-api that are not on Android. checkConsumerProguardRules checks that the
-    // release AAR packages this file.
+    // Without these, a minified app drops or renames the JSON model classes Jackson binds by
+    // reflection, or fails R8 with "Missing class" for optional dependencies of Jackson, httpclient5
+    // and slf4j-api that are not on Android. checkConsumerProguardRules checks that the release AAR
+    // packages every rule of this file.
     @Test
-    public void consumerRulesSilenceOptionalHttpClientClasses() throws IOException {
+    public void consumerRulesKeepModelsAndSilenceOptionalClasses() throws IOException {
         // Gradle runs unit tests from the module directory.
         final List<String> rules = Files.readAllLines(new File("consumer-proguard-rules.pro").toPath(),
                 StandardCharsets.UTF_8);
         for (final String rule : new String[]{
+                "-keepattributes *Annotation*",
+                "-keep class com.absmartly.sdk.json.** { *; }",
+                "-keep class com.fasterxml.jackson.** { *; }",
+                "-dontwarn java.beans.ConstructorProperties",
+                "-dontwarn java.beans.Transient",
                 "-dontwarn org.conscrypt.Conscrypt",
                 "-dontwarn org.ietf.jgss.**",
                 "-dontwarn org.slf4j.impl.StaticLoggerBinder"}) {
