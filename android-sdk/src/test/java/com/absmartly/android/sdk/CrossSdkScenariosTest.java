@@ -117,6 +117,8 @@ public class CrossSdkScenariosTest {
     private final BlockingQueue<LoggedEvent> loggedEvents = new LinkedBlockingQueue<>();
     // The events each step logged, by step index, for sameShapeAs.
     private final List<List<LoggedEvent>> stepEvents = new ArrayList<>();
+    // The publish request bodies each step sent, by step index, for sameShapeAs.
+    private final List<List<JsonNode>> stepPublishBodies = new ArrayList<>();
     private volatile ContextData readyData;
     private volatile ContextData refreshData;
 
@@ -173,6 +175,9 @@ public class CrossSdkScenariosTest {
         loggedEvents.clear();
         while (stepEvents.size() <= index) {
             stepEvents.add(Collections.<LoggedEvent>emptyList());
+        }
+        while (stepPublishBodies.size() <= index) {
+            stepPublishBodies.add(Collections.<JsonNode>emptyList());
         }
         final int requestsBefore = http.requests("PUT").size();
 
@@ -274,7 +279,7 @@ public class CrossSdkScenariosTest {
         }
         assertLoggedEvents(where, index, action, expect);
         if ("publish".equals(action)) {
-            assertPublishRequests(where, requestsBefore, expect);
+            assertPublishRequests(where, index, requestsBefore, expect);
         }
         for (final JsonNode event : expect.get("events")) {
             if ("refresh".equals(event.get("type").asText()) && event.has("data")) {
@@ -347,7 +352,8 @@ public class CrossSdkScenariosTest {
     }
 
     // Each explicit publish sends exactly one request, whose body matches the expected publish data.
-    private void assertPublishRequests(String where, int requestsBefore, JsonNode expect) throws IOException {
+    private void assertPublishRequests(String where, int index, int requestsBefore, JsonNode expect)
+            throws IOException {
         final List<RecordingHTTPClient.Request> requests = http.requests("PUT");
         final List<JsonNode> published = new ArrayList<>();
         for (final JsonNode event : expect.get("events")) {
@@ -356,12 +362,31 @@ public class CrossSdkScenariosTest {
             }
         }
         assertEquals(where + ": publish requests", published.size(), requests.size() - requestsBefore);
+        final List<JsonNode> bodies = new ArrayList<>();
         for (int i = 0; i < published.size(); ++i) {
-            if (published.get(i).has("data")) {
-                assertDataMatches(where + ": request body", published.get(i),
-                        MAPPER.readTree(requests.get(requestsBefore + i).bodyString()));
+            bodies.add(MAPPER.readTree(requests.get(requestsBefore + i).bodyString()));
+        }
+        stepPublishBodies.set(index, bodies);
+        for (int i = 0; i < published.size(); ++i) {
+            final JsonNode event = published.get(i);
+            final String at = where + ": request body " + i;
+            if (event.has("sameShapeAs")) {
+                final int reference = event.get("sameShapeAs").asInt();
+                assertSameShape(at + " sameShapeAs step " + reference, bodies.get(i),
+                        referencePublishBody(at, index, reference, i));
+            }
+            if (event.has("data")) {
+                assertDataMatches(at, event, bodies.get(i));
             }
         }
+    }
+
+    private JsonNode referencePublishBody(String where, int index, int reference, int position) {
+        assertTrue(where + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
+        final List<JsonNode> bodies = stepPublishBodies.get(reference);
+        assertTrue(where + ": step " + reference + " has no publish request " + position,
+                position < bodies.size());
+        return bodies.get(position);
     }
 
     // The expected data is a subset of the actual: every expected field must be present and equal,
