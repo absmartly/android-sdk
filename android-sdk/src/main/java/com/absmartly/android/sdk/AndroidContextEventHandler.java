@@ -8,8 +8,7 @@ import com.absmartly.sdk.json.Attribute;
 import com.absmartly.sdk.json.PublishEvent;
 
 import java.util.Map;
-
-import java8.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Reports the Android SDK in the sdk_name and sdk_version system attributes. core-api fills them

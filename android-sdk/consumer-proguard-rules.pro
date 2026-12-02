@@ -14,3 +14,9 @@
     @com.fasterxml.jackson.annotation.* <fields>;
     @com.fasterxml.jackson.annotation.* <methods>;
 }
+# Optional dependencies of httpclient5 (Conscrypt TLS strategy, Kerberos/SPNEGO auth) and of
+# slf4j-api 1.7 (a logging binding) that are not on Android. Without these a minified consumer
+# build (R8) fails with "Missing class".
+-dontwarn org.conscrypt.Conscrypt
+-dontwarn org.ietf.jgss.**
+-dontwarn org.slf4j.impl.StaticLoggerBinder

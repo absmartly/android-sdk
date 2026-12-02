@@ -5,6 +5,7 @@ import android.content.Context;
 import com.absmartly.sdk.ContextConfig;
 import com.absmartly.sdk.ContextEventLogger;
 import com.absmartly.sdk.DefaultContextDataDeserializer;
+import com.absmartly.sdk.internal.SwitchbackAssigner;
 import com.absmartly.sdk.json.ContextData;
 import com.absmartly.sdk.json.Experiment;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -40,9 +41,9 @@ import static org.junit.Assert.fail;
 
 /**
  * Replays the cross-SDK assignment-rule, semver, audience re-evaluation, system-attribute and
- * X-Agent scenarios (230-253 and 300-323 of absmartly/cross-sdk-tests) and the holdout scenarios
- * (203-227), recorded from the JavaScript SDK, against ABSmartlyAndroid. The fixtures are pinned
- * copies; CI checks each against the upstream file at its recorded commit.
+ * X-Agent scenarios (230-253 and 300-323 of absmartly/cross-sdk-tests), the holdout scenarios
+ * (203-227) and the switchback scenarios (400-425) against ABSmartlyAndroid. The fixtures are
+ * pinned copies; CI checks each against the upstream file at its recorded commit.
  *
  * The scenarios expect an exposure event from each step that queues one. Here the exposures are
  * collected in order and compared with what the context actually publishes at the end, which also
@@ -53,6 +54,7 @@ public class CrossSdkScenariosTest {
     private static final String[] RESOURCES = {
             "cross-sdk/assignment_rules_semver_scenarios.json",
             "cross-sdk/holdout_scenarios.json",
+            "cross-sdk/switchback_scenarios.json",
     };
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -229,6 +231,24 @@ public class CrossSdkScenariosTest {
                 http.setContextData(MAPPER.writeValueAsString(params.get("newData")));
                 context.refresh();
                 break;
+            // The switchback golden vectors (scenarios 400-405) call the core's assignment functions
+            // directly, as the Java wrapper does: they have no context. The 64-bit values arrive as
+            // decimal strings so that they are parsed exactly.
+            case "switchbackAssign":
+                assertEquals(where, expect.get("result"), MAPPER.valueToTree(SwitchbackAssigner.assign(
+                        params.get("clusterUnit").asText(), Long.parseLong(params.get("periodIndex").asText()),
+                        Long.parseLong(params.get("seed").asText()), params.get("armCount").asInt())));
+                assertTrue(where + ": events", expect.get("events").isEmpty());
+                return;
+            case "switchbackPermutation":
+                // The result is compared in order, which is what orderedResult asks for.
+                assertEquals(where, expect.get("result"), MAPPER.valueToTree(SwitchbackAssigner.fisherYatesPermutation(
+                        params.get("armCount").asInt(),
+                        SwitchbackAssigner.baseHash(params.get("clusterUnit").asText(),
+                                Long.parseLong(params.get("cycleIndex").asText()),
+                                Long.parseLong(params.get("seed").asText())))));
+                assertTrue(where + ": events", expect.get("events").isEmpty());
+                return;
             default:
                 fail(where + ": unsupported action");
         }

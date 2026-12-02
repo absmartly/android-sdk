@@ -246,8 +246,9 @@ public class ABSmartlyAndroid implements Closeable {
         }
 
         /**
-         * The security provider for HTTPS connections. On Android 6.0 (API 23) and earlier the
-         * default provider does not work; pass {@code Conscrypt.newProvider()} there.
+         * The security provider for HTTPS connections, for example {@code Conscrypt.newProvider()}.
+         * By default the platform's provider is used, which works on every supported Android
+         * version.
          */
         public Builder securityProvider(@Nullable Provider securityProvider) {
             this.securityProvider = securityProvider;
