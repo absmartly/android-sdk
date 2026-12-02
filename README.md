@@ -70,7 +70,7 @@ Use an `https://` endpoint. Android blocks cleartext (`http://`) traffic for app
 
 #### Auto Backup
 
-The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add these rules to your backup configuration: in `android:fullBackupContent` for Android 11 and earlier, and in both the `<cloud-backup>` and `<device-transfer>` sections of `android:dataExtractionRules` for Android 12 and later. A `database` rule also covers the database's journal files.
+The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add this rule to your backup configuration. Android 12 and later read `android:dataExtractionRules` (add the rule to both its `<cloud-backup>` and `<device-transfer>` sections) only for apps that target API level 31 or later; apps that target API level 30 or lower, and every app on Android 11 and earlier, use `android:fullBackupContent`. If your app sets both, add the rule to both. A `database` rule also covers the database's journal files.
 
 ```xml
 <exclude domain="database" path="absmartly.db" />
@@ -421,7 +421,7 @@ context.publish();                                          // one exposure: the
 
 ### Switchback Experiments
 
-Switchback experiments need no new API: `getTreatment`, `peekTreatment` and the variable methods return the variant for the current time period, and the SDK emits one exposure per period while time moves forward. A switchback is clustered by attribute: the experiment links one or more unit types to an attribute path, so set those units and attributes on the context. The first linked unit whose attribute holds a value serves the experiment, and that value is its cluster. Units of the experiment's linked types that disagree on the value, carry a value outside the experiment's allowed values, or carry no value at all get the control variant and record no exposure. Holdouts do not apply to switchbacks. Assignment rules do apply, ahead of the time schedule.
+Switchback experiments need no new API: `getTreatment`, `peekTreatment` and the variable methods return the variant for the current time period, and the SDK emits one exposure per period while time moves forward. A switchback is clustered by attribute: the experiment links one or more unit types to an attribute path, so set those units and attributes on the context. The first linked unit whose attribute holds a value serves the experiment, and that value is its cluster; linked units without a value are skipped. If no linked unit gives a value, the units that give one disagree, or the value is outside the experiment's allowed values, the context gets the control variant and records no exposure, unless an override (`setOverride()`) is set for the experiment: the override still applies and is exposed. Holdouts do not apply to switchbacks. Assignment rules do apply, ahead of the time schedule.
 
 ```java
 final Map<String, Object> store = new HashMap<>();

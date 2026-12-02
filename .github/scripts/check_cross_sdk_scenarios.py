@@ -4,6 +4,9 @@ Each fixture records the upstream commit it was copied from. This fetches test_s
 at that commit and compares the selected scenarios with the vendored ones, so an edit to a copy, or a
 commit label that does not match its content, fails CI. To update a fixture, regenerate it from a
 newer commit with --update <fixture> <commit>, where <fixture> is a key of FIXTURES.
+
+The comparison is exact: object keys must be in the same order (switchbackClusters' order selects
+the serving unit) and numbers must have the same JSON type (a cluster value 3.0 is not 3).
 """
 
 import json
@@ -23,6 +26,16 @@ FIXTURES = {
 
 def describe(ranges):
     return " and ".join("%d-%d" % r for r in ranges)
+
+
+def strict(value):
+    """A comparable form of parsed JSON that keeps object key order (json keeps it in the dict) and
+    tells 3 from 3.0 and true from 1, which == does not."""
+    if isinstance(value, dict):
+        return ("object", tuple((key, strict(item)) for key, item in value.items()))
+    if isinstance(value, list):
+        return ("array", tuple(strict(item) for item in value))
+    return (type(value).__name__, value)
 
 
 def selected(scenarios, ranges):
@@ -64,9 +77,9 @@ def check(name):
     with open(DIRECTORY + name, encoding="utf-8") as f:
         fixture = json.load(f)
     expected = upstream(fixture["commit"], ranges)
-    if fixture["scenarios"] != expected or not expected:
-        vendored = {s["name"]: s for s in fixture["scenarios"]}
-        pinned = {s["name"]: s for s in expected}
+    if strict(fixture["scenarios"]) != strict(expected) or not expected:
+        vendored = {s["name"]: strict(s) for s in fixture["scenarios"]}
+        pinned = {s["name"]: strict(s) for s in expected}
         print("%s: the vendored scenarios differ from cross-sdk-tests@%s" % (name, fixture["commit"]))
         for scenario in sorted(set(vendored) | set(pinned)):
             if scenario not in pinned:
