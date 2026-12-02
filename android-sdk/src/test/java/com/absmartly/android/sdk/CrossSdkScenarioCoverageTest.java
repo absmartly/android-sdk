@@ -7,11 +7,14 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeSet;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -20,14 +23,18 @@ import static org.junit.Assert.assertTrue;
  * resources, or a capability marked unsupported, fails here instead of passing with fewer scenarios.
  */
 public class CrossSdkScenarioCoverageTest {
-    // Gradle runs unit tests from the module directory.
-    private static final File FIXTURES = new File("src/test/resources/cross-sdk");
+    // The vendored fixtures, found through the test resources rather than the working directory.
+    private static File fixtures() throws URISyntaxException {
+        final URL directory = CrossSdkScenarioCoverageTest.class.getClassLoader().getResource("cross-sdk");
+        assertNotNull("cross-sdk test resources", directory);
+        return new File(directory.toURI());
+    }
 
     @Test
-    public void everyVendoredScenarioIsReplayed() throws IOException {
+    public void everyVendoredScenarioIsReplayed() throws IOException, URISyntaxException {
         final TreeSet<Integer> vendored = new TreeSet<>();
-        final File[] files = FIXTURES.listFiles((dir, file) -> file.endsWith(".json"));
-        assertTrue("no vendored fixtures in " + FIXTURES.getAbsolutePath(), files != null && files.length > 0);
+        final File[] files = fixtures().listFiles((dir, file) -> file.endsWith(".json"));
+        assertTrue("no vendored fixtures", files != null && files.length > 0);
         for (final File file : files) {
             for (final JsonNode scenario : new ObjectMapper().readTree(file).get("scenarios")) {
                 vendored.add(id(scenario.get("name").asText()));
@@ -36,9 +43,10 @@ public class CrossSdkScenarioCoverageTest {
         assertEquals(new ArrayList<>(vendored), new ArrayList<>(ids(false)));
     }
 
-    // The vendored inventory, so a fixture whose scenarios silently go missing fails too.
+    // The scenario ranges this SDK replays, so a range that goes missing from both the fixtures and the
+    // replay list still fails.
     @Test
-    public void vendoredFixturesHoldTheExpectedScenarioRanges() throws IOException {
+    public void theReplayedScenarioRangesAreTheExpectedOnes() throws IOException {
         final List<Integer> expected = new ArrayList<>();
         addRange(expected, 203, 227);
         addRange(expected, 230, 253);
