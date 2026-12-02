@@ -70,11 +70,10 @@ Use an `https://` endpoint. Android blocks cleartext (`http://`) traffic for app
 
 #### Auto Backup
 
-The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add these rules to your backup configuration: in `android:fullBackupContent` for Android 11 and earlier, and in both the `<cloud-backup>` and `<device-transfer>` sections of `android:dataExtractionRules` for Android 12 and later. The second rule covers SQLite's journal file.
+The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add these rules to your backup configuration: in `android:fullBackupContent` for Android 11 and earlier, and in both the `<cloud-backup>` and `<device-transfer>` sections of `android:dataExtractionRules` for Android 12 and later. A `database` rule also covers the database's journal files.
 
 ```xml
 <exclude domain="database" path="absmartly.db" />
-<exclude domain="database" path="absmartly.db-journal" />
 ```
 
 ## Getting Started

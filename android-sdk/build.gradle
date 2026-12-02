@@ -93,6 +93,37 @@ task ship() {
     dependsOn('publish')
 }
 
+// The consumer rules reach apps only through the proguard.txt packaged in the AAR, so check the
+// packaged file rather than the source one.
+tasks.register('checkConsumerProguardRules') {
+    def aar = layout.buildDirectory.file('outputs/aar/android-sdk-release.aar')
+    dependsOn 'bundleReleaseAar'
+    inputs.file(aar)
+    doLast {
+        def zip = new java.util.zip.ZipFile(aar.get().asFile)
+        try {
+            def entry = zip.getEntry('proguard.txt')
+            if (entry == null) {
+                throw new GradleException('The release AAR has no proguard.txt (consumerProguardFiles)')
+            }
+            def rules = zip.getInputStream(entry).getText('UTF-8').readLines()*.trim()
+            ['-keep class com.absmartly.sdk.json.** { *; }',
+             '-dontwarn org.conscrypt.Conscrypt',
+             '-dontwarn org.ietf.jgss.**',
+             '-dontwarn org.slf4j.impl.StaticLoggerBinder'].each { rule ->
+                if (!rules.contains(rule)) {
+                    throw new GradleException("The release AAR's proguard.txt is missing: ${rule}")
+                }
+            }
+        } finally {
+            zip.close()
+        }
+    }
+}
+tasks.named('check') {
+    dependsOn 'checkConsumerProguardRules'
+}
+
 afterEvaluate {
     publishing {
         publications {

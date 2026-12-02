@@ -59,7 +59,8 @@ public class PlatformContractTest {
     }
 
     // Without these, a minified app fails R8 with "Missing class" for optional dependencies of
-    // httpclient5 and slf4j-api that are not on Android.
+    // httpclient5 and slf4j-api that are not on Android. checkConsumerProguardRules checks that the
+    // release AAR packages this file.
     @Test
     public void consumerRulesSilenceOptionalHttpClientClasses() throws IOException {
         // Gradle runs unit tests from the module directory.
