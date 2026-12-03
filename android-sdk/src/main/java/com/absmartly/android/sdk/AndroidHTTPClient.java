@@ -1,0 +1,712 @@
+package com.absmartly.android.sdk;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import com.absmartly.sdk.DefaultHTTPClientConfig;
+import com.absmartly.sdk.HTTPClient;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.HttpURLConnection;
+import java.net.ProtocolException;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.security.Provider;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+
+/**
+ * The SDK's default {@link HTTPClient}, on the platform {@link HttpURLConnection}. It behaves like
+ * core-api's {@code DefaultHTTPClient}, which runs on Apache HttpClient 5: the same request line,
+ * headers and body, the same retries of I/O failures and 502/503 responses with the same delays,
+ * the same redirects, the same response mapping and the same connection limits. The Apache
+ * libraries are not dependencies of this SDK.
+ *
+ * <p>What differs from Apache, all on the transport level:
+ * <ul>
+ *   <li>Requests ask for {@code Accept-Encoding: identity} (Apache sends no Accept-Encoding,
+ *   which means the same), so that Android's connection does not ask for gzip. A caller's
+ *   Accept-Encoding header is sent instead.</li>
+ *   <li>User-Agent, Accept and connection management headers are the platform's.</li>
+ *   <li>When a connection drops after a GET was sent and before its response arrives, the
+ *   platform may send the GET once more on a new connection before reporting the failure (the JDK
+ *   always does; Android does when the connection was a reused one), and the retry loop counts
+ *   that as one attempt. Apache does not resend on its own. A PUT or POST is never resent by the
+ *   platform.</li>
+ *   <li>A response whose Content-Type names an unsupported charset fails at once with that
+ *   exception. Apache sends the request again up to the retry limit and then never completes
+ *   it.</li>
+ * </ul>
+ *
+ * <p>Use it wherever core-api would create a {@code DefaultHTTPClient}, for example
+ * {@code Client.create(clientConfig, AndroidHTTPClient.create())}.
+ */
+public final class AndroidHTTPClient implements HTTPClient {
+
+    /** A client with {@link DefaultHTTPClientConfig}'s defaults. */
+    @NonNull
+    public static AndroidHTTPClient create() {
+        return new AndroidHTTPClient(DefaultHTTPClientConfig.create());
+    }
+
+    /**
+     * A client configured like {@code DefaultHTTPClient.create(config)}. The connect timeout, the
+     * connection request (lease) timeout, the retries, the retry interval and the security provider
+     * apply. The keep-alive and the HTTP version policy do not: the platform manages connection
+     * reuse and protocol negotiation for {@link HttpURLConnection}.
+     *
+     * @throws SecurityException if the TLS context cannot be created with the security provider
+     * @throws IllegalArgumentException if a timeout is negative
+     */
+    @NonNull
+    public static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config) {
+        return new AndroidHTTPClient(config);
+    }
+
+    // Apache's pool limits and redirect cap, as DefaultHTTPClient configures them.
+    static final int MAX_CONNECTIONS_TOTAL = 200;
+    static final int MAX_CONNECTIONS_PER_ROUTE = 20;
+    static final int MAX_REDIRECTS = 50;
+    private static final long CLOSE_GRACE_MS = 5000;
+    private static final int MIN_RETRY_INTERVAL = 5;
+    private static final String JSON_CONTENT_TYPE = "application/json; charset=UTF-8";
+    private static final String FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=ISO-8859-1";
+
+    // Apache's EnglishReasonPhraseCatalog. DefaultHTTPClient's responses carry this phrase for the
+    // status code, not the one the server sent, and core-api reports it as the error message.
+    private static final Map<Integer, String> REASON_PHRASES = new HashMap<>();
+
+    static {
+        REASON_PHRASES.put(100, "Continue");
+        REASON_PHRASES.put(101, "Switching Protocols");
+        REASON_PHRASES.put(102, "Processing");
+        REASON_PHRASES.put(103, "Early Hints");
+        REASON_PHRASES.put(200, "OK");
+        REASON_PHRASES.put(201, "Created");
+        REASON_PHRASES.put(202, "Accepted");
+        REASON_PHRASES.put(203, "Non Authoritative Information");
+        REASON_PHRASES.put(204, "No Content");
+        REASON_PHRASES.put(205, "Reset Content");
+        REASON_PHRASES.put(206, "Partial Content");
+        REASON_PHRASES.put(207, "Multi-Status");
+        REASON_PHRASES.put(208, "Already Reported");
+        REASON_PHRASES.put(226, "IM Used");
+        REASON_PHRASES.put(300, "Multiple Choices");
+        REASON_PHRASES.put(301, "Moved Permanently");
+        REASON_PHRASES.put(302, "Moved Temporarily");
+        REASON_PHRASES.put(303, "See Other");
+        REASON_PHRASES.put(304, "Not Modified");
+        REASON_PHRASES.put(305, "Use Proxy");
+        REASON_PHRASES.put(307, "Temporary Redirect");
+        REASON_PHRASES.put(308, "Permanent Redirect");
+        REASON_PHRASES.put(400, "Bad Request");
+        REASON_PHRASES.put(401, "Unauthorized");
+        REASON_PHRASES.put(402, "Payment Required");
+        REASON_PHRASES.put(403, "Forbidden");
+        REASON_PHRASES.put(404, "Not Found");
+        REASON_PHRASES.put(405, "Method Not Allowed");
+        REASON_PHRASES.put(406, "Not Acceptable");
+        REASON_PHRASES.put(407, "Proxy Authentication Required");
+        REASON_PHRASES.put(408, "Request Timeout");
+        REASON_PHRASES.put(409, "Conflict");
+        REASON_PHRASES.put(410, "Gone");
+        REASON_PHRASES.put(411, "Length Required");
+        REASON_PHRASES.put(412, "Precondition Failed");
+        REASON_PHRASES.put(413, "Request Too Long");
+        REASON_PHRASES.put(414, "Request-URI Too Long");
+        REASON_PHRASES.put(415, "Unsupported Media Type");
+        REASON_PHRASES.put(416, "Requested Range Not Satisfiable");
+        REASON_PHRASES.put(417, "Expectation Failed");
+        REASON_PHRASES.put(419, "Insufficient Space On Resource");
+        REASON_PHRASES.put(420, "Method Failure");
+        REASON_PHRASES.put(421, "Misdirected Request");
+        REASON_PHRASES.put(422, "Unprocessable Entity");
+        REASON_PHRASES.put(423, "Locked");
+        REASON_PHRASES.put(424, "Failed Dependency");
+        REASON_PHRASES.put(425, "Too Early");
+        REASON_PHRASES.put(426, "Upgrade Required");
+        REASON_PHRASES.put(428, "Precondition Required");
+        REASON_PHRASES.put(429, "Too Many Requests");
+        REASON_PHRASES.put(431, "Request Header Fields Too Large");
+        REASON_PHRASES.put(451, "Unavailable For Legal Reasons");
+        REASON_PHRASES.put(500, "Internal Server Error");
+        REASON_PHRASES.put(501, "Not Implemented");
+        REASON_PHRASES.put(502, "Bad Gateway");
+        REASON_PHRASES.put(503, "Service Unavailable");
+        REASON_PHRASES.put(504, "Gateway Timeout");
+        REASON_PHRASES.put(505, "Http Version Not Supported");
+        REASON_PHRASES.put(506, "Variant Also Negotiates");
+        REASON_PHRASES.put(507, "Insufficient Storage");
+        REASON_PHRASES.put(508, "Loop Detected");
+        REASON_PHRASES.put(510, "Not Extended");
+        REASON_PHRASES.put(511, "Network Authentication Required");
+    }
+
+    private final SSLSocketFactory sslSocketFactory;
+    private final int connectTimeoutMs;
+    private final long connectionRequestTimeoutMs;
+    private final int maxRetries;
+    private final long retryIntervalUs;
+    private final ExecutorService executor;
+    private final Semaphore totalConnections = new Semaphore(MAX_CONNECTIONS_TOTAL, true);
+    private final Map<String, Semaphore> routeConnections = new HashMap<>();
+    private final Set<HttpURLConnection> openConnections = new HashSet<>();
+    private volatile boolean closed;
+
+    private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config) {
+        this.sslSocketFactory = sslContext(config.getSecurityProvider()).getSocketFactory();
+        this.connectTimeoutMs = (int) Math.min(Integer.MAX_VALUE,
+                notNegative(config.getConnectTimeout(), "duration"));
+        this.connectionRequestTimeoutMs = notNegative(config.getConnectionRequestTimeout(), "duration");
+        this.maxRetries = config.getMaxRetries();
+        this.retryIntervalUs = Math.max(0,
+                (2000 * (config.getRetryInterval() - MIN_RETRY_INTERVAL)) / (1L << maxRetries));
+        this.executor = Executors.newCachedThreadPool(new ThreadFactory() {
+            private final AtomicInteger count = new AtomicInteger();
+
+            @Override
+            public Thread newThread(@NonNull Runnable runnable) {
+                final Thread thread = new Thread(runnable, "absmartly-http-" + count.incrementAndGet());
+                thread.setDaemon(true);
+                return thread;
+            }
+        });
+    }
+
+    // As Apache's SSLContexts: TLS from the given provider, or the platform default.
+    private static SSLContext sslContext(@Nullable Provider provider) {
+        try {
+            final SSLContext context = provider != null
+                    ? SSLContext.getInstance("TLS", provider)
+                    : SSLContext.getInstance("TLS");
+            context.init(null, null, null);
+            return context;
+        } catch (Throwable e) {
+            throw new SecurityException("Error initializing SSL context", e);
+        }
+    }
+
+    private static long notNegative(long value, String name) {
+        if (value < 0) {
+            throw new IllegalArgumentException(name + " must not be negative: " + value);
+        }
+        return value;
+    }
+
+    @Override
+    public CompletableFuture<Response> get(@NonNull String url, @Nullable Map<String, String> query,
+            @Nullable Map<String, String> headers) {
+        return execute(new Request("GET", requestUri(url, query), headers, null));
+    }
+
+    @Override
+    public CompletableFuture<Response> put(@NonNull String url, @Nullable Map<String, String> query,
+            @Nullable Map<String, String> headers, @NonNull byte[] body) {
+        return execute(entityRequest("PUT", url, query, headers, body));
+    }
+
+    @Override
+    public CompletableFuture<Response> post(@NonNull String url, @Nullable Map<String, String> query,
+            @Nullable Map<String, String> headers, @NonNull byte[] body) {
+        return execute(entityRequest("POST", url, query, headers, body));
+    }
+
+    // Like Apache's SimpleRequestBuilder, a PUT or POST without a body sends its query parameters
+    // as a form body instead of in the URL.
+    private static Request entityRequest(String method, String url, @Nullable Map<String, String> query,
+            @Nullable Map<String, String> headers, @Nullable byte[] body) {
+        if (body == null && query != null && !query.isEmpty()) {
+            final byte[] form = encodeQuery(query.entrySet(), StandardCharsets.ISO_8859_1, true)
+                    .getBytes(StandardCharsets.US_ASCII);
+            return new Request(method, requestUri(url, null), headers, new Body(form, FORM_CONTENT_TYPE));
+        }
+        return new Request(method, requestUri(url, query), headers,
+                body != null ? new Body(body, JSON_CONTENT_TYPE) : null);
+    }
+
+    // The URI Apache requests: the parsed URL (a malformed one throws here, synchronously, as in
+    // DefaultHTTPClient), "/" for an empty path, and the query parameters appended to any query it
+    // already has, all percent-encoded as RFC 3986 unreserved characters.
+    static URI requestUri(String url, @Nullable Map<String, String> query) {
+        final URI uri = URI.create(url);
+        String path = uri.getRawPath();
+        if (path == null || path.trim().isEmpty()) {
+            path = "/";
+        }
+        String rawQuery = uri.getRawQuery();
+        if (query != null && !query.isEmpty()) {
+            final List<Map.Entry<String, String>> parameters = new ArrayList<>();
+            if (rawQuery != null) {
+                parameters.addAll(parseQuery(rawQuery));
+            }
+            parameters.addAll(query.entrySet());
+            rawQuery = encodeQuery(parameters, StandardCharsets.UTF_8, false);
+        }
+        final StringBuilder target = new StringBuilder();
+        target.append(uri.getScheme()).append("://").append(uri.getRawAuthority()).append(path);
+        if (rawQuery != null) {
+            target.append('?').append(rawQuery);
+        }
+        return URI.create(target.toString());
+    }
+
+    private static List<Map.Entry<String, String>> parseQuery(String rawQuery) {
+        final List<Map.Entry<String, String>> parameters = new ArrayList<>();
+        for (final String pair : rawQuery.split("&")) {
+            final int separator = pair.indexOf('=');
+            final String name = separator >= 0 ? pair.substring(0, separator) : pair;
+            if (!name.isEmpty()) {
+                parameters.add(new AbstractMap.SimpleImmutableEntry<>(percentDecode(name),
+                        separator >= 0 ? percentDecode(pair.substring(separator + 1)) : null));
+            }
+        }
+        return parameters;
+    }
+
+    private static String percentDecode(String value) {
+        try {
+            // '+' stays a plus sign, as Apache parses a query (plusAsBlank false).
+            return URLDecoder.decode(value.replace("+", "%2B"), "UTF-8");
+        } catch (UnsupportedEncodingException | IllegalArgumentException e) {
+            return value;
+        }
+    }
+
+    static String encodeQuery(Iterable<? extends Map.Entry<String, String>> parameters, Charset charset,
+            boolean blankAsPlus) {
+        final StringBuilder query = new StringBuilder();
+        for (final Map.Entry<String, String> parameter : parameters) {
+            if (query.length() > 0) {
+                query.append('&');
+            }
+            percentEncode(query, parameter.getKey(), charset, blankAsPlus);
+            if (parameter.getValue() != null) {
+                query.append('=');
+                percentEncode(query, parameter.getValue(), charset, blankAsPlus);
+            }
+        }
+        return query.toString();
+    }
+
+    // Apache's PercentCodec with the RFC 3986 unreserved set: A-Z a-z 0-9 - . _ ~ stay, a blank
+    // becomes '+' in a form body, and every other byte becomes %XX in upper case.
+    private static void percentEncode(StringBuilder out, @Nullable String content, Charset charset,
+            boolean blankAsPlus) {
+        if (content == null) {
+            return;
+        }
+        final ByteBuffer bytes = charset.encode(CharBuffer.wrap(content));
+        while (bytes.hasRemaining()) {
+            final int b = bytes.get() & 0xff;
+            if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                    || b == '-' || b == '.' || b == '_' || b == '~') {
+                out.append((char) b);
+            } else if (blankAsPlus && b == ' ') {
+                out.append('+');
+            } else {
+                out.append('%').append(Character.toUpperCase(Character.forDigit((b >> 4) & 0xF, 16)))
+                        .append(Character.toUpperCase(Character.forDigit(b & 0xF, 16)));
+            }
+        }
+    }
+
+    private CompletableFuture<Response> execute(final Request request) {
+        final CompletableFuture<Response> future = new CompletableFuture<>();
+        try {
+            // After close() the executor rejects the task, and the request is cancelled below.
+            executor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        future.complete(followRedirects(request));
+                    } catch (Throwable e) {
+                        future.completeExceptionally(closed && !(e instanceof CancellationException)
+                                ? new CancellationException("Request execution cancelled") : e);
+                    }
+                }
+            });
+        } catch (Throwable e) {
+            future.completeExceptionally(closed ? new CancellationException("Request execution cancelled") : e);
+        }
+        return future;
+    }
+
+    // Apache's AsyncRedirectExec around its AsyncHttpRequestRetryExec: a redirect with a Location
+    // is followed up to 50 times, never in a circle, keeping the original request's method,
+    // headers and body, except that 301/302 (for POST) and 303 (for other than GET/HEAD) turn it
+    // into a new GET without the original headers or body. Retries count across the redirects of
+    // one request.
+    private Response followRedirects(Request original) throws Exception {
+        final AtomicInteger execCount = new AtomicInteger(1);
+        final Set<URI> redirectLocations = new HashSet<>();
+        Request current = original;
+        int redirectCount = 0;
+        while (true) {
+            final Exchange exchange = executeWithRetries(current, execCount);
+            final String location = exchange.location;
+            final int code = exchange.response.getStatusCode();
+            if (location == null || !isRedirect(code)) {
+                return exchange.response;
+            }
+            if (redirectCount >= MAX_REDIRECTS) {
+                throw new ProtocolException("Maximum redirects (" + MAX_REDIRECTS + ") exceeded");
+            }
+            redirectCount++;
+            final URI redirectUri = locationUri(current.uri, location);
+            if (redirectLocations.contains(redirectUri)) {
+                throw new ProtocolException("Circular redirect to '" + redirectUri + "'");
+            }
+            redirectLocations.add(redirectUri);
+            if (redirectUri.getHost() == null) {
+                throw new ProtocolException("Redirect URI does not specify a valid host name: " + redirectUri);
+            }
+            final boolean toGet = ((code == 301 || code == 302) && "POST".equals(current.method))
+                    || (code == 303 && !"GET".equals(current.method) && !"HEAD".equals(current.method));
+            current = toGet
+                    ? new Request("GET", redirectUri, null, null)
+                    : new Request(original.method, redirectUri, original.headers, current.body);
+        }
+    }
+
+    private static boolean isRedirect(int code) {
+        return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+    }
+
+    // Apache's DefaultRedirectStrategy: the normalized Location with a lower-case host, resolved
+    // against the request URI when relative.
+    private static URI locationUri(URI requestUri, String location) throws ProtocolException {
+        try {
+            URI uri = new URI(location).normalize();
+            if (uri.getHost() != null) {
+                uri = new URI(uri.getScheme(), uri.getRawUserInfo(), uri.getHost().toLowerCase(Locale.ROOT),
+                        uri.getPort(), uri.getPath(), uri.getQuery(), uri.getFragment());
+            }
+            if (!uri.isAbsolute()) {
+                uri = requestUri.resolve(uri).normalize();
+            }
+            return uri;
+        } catch (URISyntaxException | IllegalArgumentException e) {
+            final ProtocolException exception = new ProtocolException("Invalid redirect URI: " + location);
+            exception.initCause(e);
+            throw exception;
+        }
+    }
+
+    // core-api's DefaultHTTPClientRetryStrategy as Apache applies it: an I/O failure, or a 502 or
+    // 503 response, is retried while the execution count is at most maxRetries. A response retry
+    // waits 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure
+    // retries after the last response retry's delay, or at once.
+    private Exchange executeWithRetries(Request request, AtomicInteger execCount) throws Exception {
+        long delayMs = 0;
+        while (true) {
+            final Exchange exchange;
+            try {
+                exchange = executeOnce(request);
+            } catch (IOException e) {
+                if (closed || execCount.get() > maxRetries) {
+                    throw e;
+                }
+                execCount.incrementAndGet();
+                sleep(delayMs);
+                continue;
+            }
+            final int code = exchange.response.getStatusCode();
+            if ((code == 502 || code == 503) && execCount.get() <= maxRetries) {
+                delayMs = MIN_RETRY_INTERVAL + (((1L << (execCount.get() - 1)) * retryIntervalUs) / 1000);
+                execCount.incrementAndGet();
+                sleep(delayMs);
+                continue;
+            }
+            return exchange;
+        }
+    }
+
+    private void sleep(long delayMs) throws InterruptedException {
+        if (closed) {
+            throw new CancellationException("Request execution cancelled");
+        }
+        if (delayMs > 0) {
+            Thread.sleep(delayMs);
+        }
+    }
+
+    private Exchange executeOnce(Request request) throws Exception {
+        final Semaphore route = routeConnections(request.uri);
+        acquire(totalConnections);
+        try {
+            acquire(route);
+            try {
+                return exchange(request);
+            } finally {
+                route.release();
+            }
+        } finally {
+            totalConnections.release();
+        }
+    }
+
+    private synchronized Semaphore routeConnections(URI uri) {
+        final String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        final int port = uri.getPort() != -1 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
+        final String key = scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + ":" + port;
+        Semaphore semaphore = routeConnections.get(key);
+        if (semaphore == null) {
+            semaphore = new Semaphore(MAX_CONNECTIONS_PER_ROUTE, true);
+            routeConnections.put(key, semaphore);
+        }
+        return semaphore;
+    }
+
+    // Apache leases a pooled connection for each execution and gives up after the connection
+    // request timeout (none when it is 0); the failure is not retried.
+    private void acquire(Semaphore semaphore) throws InterruptedException, TimeoutException {
+        if (connectionRequestTimeoutMs == 0) {
+            semaphore.acquire();
+        } else if (!semaphore.tryAcquire(connectionRequestTimeoutMs, TimeUnit.MILLISECONDS)) {
+            throw new TimeoutException("Connection request timed out after " + connectionRequestTimeoutMs + " ms");
+        }
+    }
+
+    private Exchange exchange(Request request) throws IOException {
+        final URL url = request.uri.toURL();
+        final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        synchronized (openConnections) {
+            openConnections.add(connection);
+        }
+        try {
+            if (connection instanceof HttpsURLConnection) {
+                ((HttpsURLConnection) connection).setSSLSocketFactory(sslSocketFactory);
+            }
+            connection.setRequestMethod(request.method);
+            connection.setInstanceFollowRedirects(false);
+            // With caching off the JDK adds Cache-Control and Pragma headers Apache does not send;
+            // no response cache is installed, so nothing is cached either way.
+            connection.setUseCaches(true);
+            connection.setConnectTimeout(connectTimeoutMs);
+            // Apache sets no response timeout here.
+            connection.setReadTimeout(0);
+            boolean contentType = false;
+            boolean acceptEncoding = false;
+            if (request.headers != null) {
+                for (final Map.Entry<String, String> header : request.headers.entrySet()) {
+                    connection.setRequestProperty(header.getKey(), header.getValue());
+                    contentType |= "Content-Type".equalsIgnoreCase(header.getKey());
+                    acceptEncoding |= "Accept-Encoding".equalsIgnoreCase(header.getKey());
+                }
+            }
+            if (!acceptEncoding) {
+                // Apache asks for no content coding; without this, Android's HttpURLConnection
+                // would ask for gzip.
+                connection.setRequestProperty("Accept-Encoding", "identity");
+            }
+            if (request.body != null) {
+                if (!contentType) {
+                    connection.setRequestProperty("Content-Type", request.body.contentType);
+                }
+                // Streamed with a fixed length: Apache sends a Content-Length, and the platform then
+                // never resends the body on its own; only the retry loop here does.
+                connection.setDoOutput(true);
+                connection.setFixedLengthStreamingMode(request.body.content.length);
+                final OutputStream out = connection.getOutputStream();
+                try {
+                    out.write(request.body.content);
+                } finally {
+                    out.close();
+                }
+            }
+
+            final int code = connection.getResponseCode();
+            if (code == -1) {
+                throw new ProtocolException("Invalid HTTP response");
+            }
+            final String location = connection.getHeaderField("Location");
+            // Apache gives a 204 or 304 response no entity: no content type and no content.
+            final boolean hasEntity = code != 204 && code != 304;
+            final byte[] content = hasEntity ? readBody(connection, code) : null;
+            final String mimeType = hasEntity ? mimeType(connection.getHeaderField("Content-Type")) : null;
+            return new Exchange(new DefaultResponse(code, REASON_PHRASES.get(code), mimeType, content), location);
+        } finally {
+            synchronized (openConnections) {
+                openConnections.remove(connection);
+            }
+            connection.disconnect();
+        }
+    }
+
+    private static byte[] readBody(HttpURLConnection connection, int code) throws IOException {
+        final InputStream in = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (in == null) {
+            return new byte[0];
+        }
+        try {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            final byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                bytes.write(buffer, 0, read);
+            }
+            return bytes.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    // Apache's ContentType.parse: the MIME type before the first ';', as sent. A charset parameter
+    // Charset.forName rejects fails the request with its exception.
+    @Nullable
+    static String mimeType(@Nullable String header) {
+        if (header == null || header.trim().isEmpty()) {
+            return null;
+        }
+        final String element = header.split(",", -1)[0];
+        final String[] parts = element.split(";", -1);
+        final String mimeType = parts[0].trim();
+        if (mimeType.isEmpty()) {
+            return null;
+        }
+        for (int i = 1; i < parts.length; ++i) {
+            final int separator = parts[i].indexOf('=');
+            if (separator < 0 || !"charset".equalsIgnoreCase(parts[i].substring(0, separator).trim())) {
+                continue;
+            }
+            String charset = parts[i].substring(separator + 1).trim();
+            if (charset.length() >= 2 && charset.startsWith("\"") && charset.endsWith("\"")) {
+                charset = charset.substring(1, charset.length() - 1);
+            }
+            if (!charset.trim().isEmpty()) {
+                Charset.forName(charset);
+            }
+            break;
+        }
+        return mimeType;
+    }
+
+    /**
+     * Stops new requests, which then complete with a {@link CancellationException}, and waits up
+     * to five seconds for requests in progress before cancelling them, as Apache's graceful close.
+     */
+    @Override
+    public void close() {
+        closed = true;
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(CLOSE_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                cancelInProgress();
+            }
+        } catch (InterruptedException e) {
+            cancelInProgress();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // A blocked socket read ignores interrupts, so the connections are closed as well.
+    private void cancelInProgress() {
+        executor.shutdownNow();
+        final List<HttpURLConnection> connections;
+        synchronized (openConnections) {
+            connections = new ArrayList<>(openConnections);
+        }
+        for (final HttpURLConnection connection : connections) {
+            connection.disconnect();
+        }
+    }
+
+    private static final class Body {
+        final byte[] content;
+        final String contentType;
+
+        Body(byte[] content, String contentType) {
+            this.content = content;
+            this.contentType = contentType;
+        }
+    }
+
+    private static final class Request {
+        final String method;
+        final URI uri;
+        final Map<String, String> headers;
+        final Body body;
+
+        Request(String method, URI uri, @Nullable Map<String, String> headers, @Nullable Body body) {
+            this.method = method;
+            this.uri = uri;
+            this.headers = headers != null ? new LinkedHashMap<>(headers) : null;
+            this.body = body;
+        }
+    }
+
+    private static final class Exchange {
+        final Response response;
+        final String location;
+
+        Exchange(Response response, @Nullable String location) {
+            this.response = response;
+            this.location = location;
+        }
+    }
+
+    static final class DefaultResponse implements HTTPClient.Response {
+        private final int statusCode;
+        private final String statusMessage;
+        private final String contentType;
+        private final byte[] content;
+
+        DefaultResponse(int statusCode, @Nullable String statusMessage, @Nullable String contentType,
+                @Nullable byte[] content) {
+            this.statusCode = statusCode;
+            this.statusMessage = statusMessage;
+            this.contentType = contentType;
+            this.content = content;
+        }
+
+        @Override
+        public int getStatusCode() {
+            return statusCode;
+        }
+
+        @Override
+        public String getStatusMessage() {
+            return statusMessage;
+        }
+
+        @Override
+        public String getContentType() {
+            return contentType;
+        }
+
+        @Override
+        public byte[] getContent() {
+            return content;
+        }
+    }
+}

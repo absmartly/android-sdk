@@ -12,7 +12,6 @@ import com.absmartly.sdk.Client;
 import com.absmartly.sdk.ClientConfig;
 import com.absmartly.sdk.ContextConfig;
 import com.absmartly.sdk.DefaultContextEventHandler;
-import com.absmartly.sdk.DefaultHTTPClient;
 import com.absmartly.sdk.DefaultHTTPClientConfig;
 import com.absmartly.sdk.HTTPClient;
 import com.absmartly.sdk.json.ContextData;
@@ -73,7 +72,7 @@ public class ABSmartlyAndroid implements Closeable {
                 if (securityProvider != null) {
                     config.setSecurityProvider(securityProvider);
                 }
-                return DefaultHTTPClient.create(config);
+                return AndroidHTTPClient.create(config);
             }
         };
     }

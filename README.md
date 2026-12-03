@@ -38,35 +38,25 @@ configurations.all {
 }
 ```
 
-#### Packaging (temporary)
+#### HTTP Client
 
-The SDK's HTTP client libraries each contain a `META-INF/DEPENDENCIES` file, and the Android build stops with `4 files found with path 'META-INF/DEPENDENCIES'` when it packages your app. Until a release fixes this, exclude the file in your app's `build.gradle`:
+The SDK sends its requests with `AndroidHTTPClient`, which runs on the platform's `HttpURLConnection`. Apache HttpClient, which the Java SDK's `DefaultHTTPClient` uses, is not a dependency of the Android SDK. `AndroidHTTPClient` sends the same requests and handles responses, errors and retries the same way as `DefaultHTTPClient`, and takes the same `DefaultHTTPClientConfig`.
 
-```gradle
-android {
-    packaging {
-        resources {
-            excludes += ['META-INF/DEPENDENCIES']
-        }
-    }
-}
-```
+With the Java SDK directly, pass an `AndroidHTTPClient`, or your own `HTTPClient` implementation, to `Client.create(clientConfig, httpClient)`. Do not call `Client.create(clientConfig)` or `ABSmartly.builder()`: they create a `DefaultHTTPClient`, which fails with `NoClassDefFoundError` because Apache HttpClient is not on the classpath.
 
 #### ProGuard / R8 Rules
 
-The Android SDK ships with consumer ProGuard rules that are automatically applied when building your release APK. These rules ensure the JSON model classes used for serialization/deserialization are preserved, and silence warnings about optional classes of the HTTP client and logging libraries that are not on Android. If you encounter issues, verify the following rules are active:
+The Android SDK ships with consumer ProGuard rules that are automatically applied when building your release APK. These rules ensure the JSON model classes used for serialization/deserialization are preserved, and silence warnings about an optional class of the logging library that is not on Android. If you encounter issues, verify the following rules are active:
 
 ```proguard
 -keep class com.absmartly.sdk.json.** { *; }
 -keep class com.fasterxml.jackson.** { *; }
--dontwarn org.conscrypt.Conscrypt
--dontwarn org.ietf.jgss.**
 -dontwarn org.slf4j.impl.StaticLoggerBinder
 ```
 
 #### Network Security
 
-Use an `https://` endpoint. Do not rely on Android's cleartext policy (`android:usesCleartextTraffic` or a network security configuration) to stop an `http://` endpoint: Android enforces it on a best-effort basis, and the SDK's default HTTP client does not consult it.
+Use an `https://` endpoint. The SDK's `HttpURLConnection` follows your app's cleartext policy (`android:usesCleartextTraffic` or a network security configuration), but Android enforces that policy on a best-effort basis, so do not rely on it to stop an `http://` endpoint.
 
 #### Auto Backup
 
@@ -121,10 +111,11 @@ final ABSmartlyAndroid sdk = ABSmartlyAndroid.create(
 
 #### Advanced Configuration (Java SDK directly)
 
-For advanced use cases where you need full control over the Client and configuration:
+For advanced use cases where you need full control over the Client and configuration. Pass the HTTP client explicitly (see [HTTP Client](#http-client)):
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 
 final ClientConfig clientConfig = ClientConfig.create()
     .setEndpoint("https://your-company.absmartly.io/v1")
@@ -132,7 +123,7 @@ final ClientConfig clientConfig = ClientConfig.create()
     .setApplication("android-app")
     .setEnvironment("production");
 
-final Client absmartlyClient = Client.create(clientConfig);
+final Client absmartlyClient = Client.create(clientConfig, AndroidHTTPClient.create());
 
 final ABSmartlyConfig sdkConfig = ABSmartlyConfig.create()
     .setClient(absmartlyClient);
@@ -146,6 +137,7 @@ If you are using the Java SDK directly, you can create the SQLite cache alongsid
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 import com.absmartly.android.sdk.cache.SqliteAndroidLocalCache;
 
 final SqliteAndroidLocalCache cache = new SqliteAndroidLocalCache(getApplicationContext());
@@ -156,7 +148,7 @@ final ClientConfig clientConfig = ClientConfig.create()
     .setApplication("android-app")
     .setEnvironment("production");
 
-final Client absmartlyClient = Client.create(clientConfig);
+final Client absmartlyClient = Client.create(clientConfig, AndroidHTTPClient.create());
 
 final ABSmartlyConfig sdkConfig = ABSmartlyConfig.create()
     .setClient(absmartlyClient);
@@ -196,6 +188,7 @@ With the Java SDK directly, create the *Client* instance as follows:
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 import org.conscrypt.Conscrypt;
 
 final ClientConfig clientConfig = ClientConfig.create()
@@ -207,7 +200,7 @@ final ClientConfig clientConfig = ClientConfig.create()
 final DefaultHTTPClientConfig httpClientConfig = DefaultHTTPClientConfig.create()
     .setSecurityProvider(Conscrypt.newProvider());
 
-final DefaultHTTPClient httpClient = DefaultHTTPClient.create(httpClientConfig);
+final AndroidHTTPClient httpClient = AndroidHTTPClient.create(httpClientConfig);
 
 final Client absmartlyClient = Client.create(clientConfig, httpClient);
 

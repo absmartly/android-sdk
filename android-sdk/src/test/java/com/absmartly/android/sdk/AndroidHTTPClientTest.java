@@ -1,0 +1,678 @@
+package com.absmartly.android.sdk;
+
+import com.absmartly.sdk.DefaultHTTPClientConfig;
+import com.absmartly.sdk.HTTPClient;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.NoSuchAlgorithmException;
+import java.security.Provider;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+/**
+ * AndroidHTTPClient against a local HTTP/1.1 server, checked against what core-api's
+ * DefaultHTTPClient (Apache HttpClient 5.1.3) sends and returns for the same calls.
+ */
+public class AndroidHTTPClientTest {
+
+    /** One request the server received. */
+    static final class Received {
+        String method;
+        String target;
+        final Map<String, String> headers = new LinkedHashMap<>();
+        byte[] body = new byte[0];
+
+        String header(String name) {
+            return headers.get(name.toLowerCase(Locale.ROOT));
+        }
+    }
+
+    /** A canned response, written as raw HTTP/1.1. */
+    static final class Reply {
+        final String head;
+        final byte[] body;
+        final long delayMs;
+        final boolean drop;
+
+        Reply(String head, byte[] body, long delayMs, boolean drop) {
+            this.head = head;
+            this.body = body;
+            this.delayMs = delayMs;
+            this.drop = drop;
+        }
+
+        static Reply of(int code, String reason, String contentType, String body) {
+            final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            final StringBuilder head = new StringBuilder("HTTP/1.1 " + code + " " + reason + "\r\n");
+            if (contentType != null) {
+                head.append("Content-Type: ").append(contentType).append("\r\n");
+            }
+            head.append("Content-Length: ").append(bytes.length).append("\r\n");
+            return new Reply(head.toString(), bytes, 0, false);
+        }
+
+        static Reply raw(String head) {
+            return new Reply(head, new byte[0], 0, false);
+        }
+
+        static Reply drop() {
+            return new Reply(null, new byte[0], 0, true);
+        }
+
+        Reply delayed(long ms) {
+            return new Reply(head, body, ms, drop);
+        }
+    }
+
+    /** A single-threaded-per-connection HTTP/1.1 server that closes after each response. */
+    static final class Server implements AutoCloseable {
+        final ServerSocket socket;
+        final BlockingQueue<Reply> replies = new LinkedBlockingQueue<>();
+        final BlockingQueue<Received> received = new LinkedBlockingQueue<>();
+        final List<Long> arrivals = Collections.synchronizedList(new ArrayList<Long>());
+        final Thread thread;
+
+        Server() throws IOException {
+            socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!socket.isClosed()) {
+                        try {
+                            final Socket client = socket.accept();
+                            new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    serve(client);
+                                }
+                            }).start();
+                        } catch (IOException e) {
+                            return;
+                        }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        String url(String path) {
+            return "http://127.0.0.1:" + socket.getLocalPort() + path;
+        }
+
+        void serve(Socket client) {
+            try {
+                final InputStream in = client.getInputStream();
+                final Received request = new Received();
+                final String requestLine = readLine(in);
+                if (requestLine == null) {
+                    client.close();
+                    return;
+                }
+                arrivals.add(System.nanoTime());
+                final String[] parts = requestLine.split(" ");
+                request.method = parts[0];
+                request.target = parts[1];
+                String line;
+                while ((line = readLine(in)) != null && !line.isEmpty()) {
+                    final int colon = line.indexOf(':');
+                    request.headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                            line.substring(colon + 1).trim());
+                }
+                final String length = request.header("Content-Length");
+                if (length != null) {
+                    final byte[] body = new byte[Integer.parseInt(length)];
+                    int read = 0;
+                    while (read < body.length) {
+                        final int n = in.read(body, read, body.length - read);
+                        if (n < 0) {
+                            break;
+                        }
+                        read += n;
+                    }
+                    request.body = body;
+                }
+                received.add(request);
+                final Reply reply = replies.poll(5, TimeUnit.SECONDS);
+                if (reply == null || reply.drop) {
+                    client.close();
+                    return;
+                }
+                if (reply.delayMs > 0) {
+                    Thread.sleep(reply.delayMs);
+                }
+                final OutputStream out = client.getOutputStream();
+                out.write((reply.head + "Connection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(reply.body);
+                out.flush();
+                client.close();
+            } catch (IOException | InterruptedException e) {
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        private static String readLine(InputStream in) throws IOException {
+            final ByteArrayOutputStream line = new ByteArrayOutputStream();
+            int b;
+            while ((b = in.read()) != -1) {
+                if (b == '\n') {
+                    final byte[] bytes = line.toByteArray();
+                    final int end = bytes.length > 0 && bytes[bytes.length - 1] == '\r' ? bytes.length - 1 : bytes.length;
+                    return new String(bytes, 0, end, StandardCharsets.ISO_8859_1);
+                }
+                line.write(b);
+            }
+            return line.size() > 0 ? line.toString("ISO-8859-1") : null;
+        }
+
+        Received next() throws InterruptedException {
+            final Received request = received.poll(10, TimeUnit.SECONDS);
+            assertTrue("the server received no request", request != null);
+            return request;
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+    }
+
+    private Server server;
+    private AndroidHTTPClient client;
+
+    @Before
+    public void setUp() throws IOException {
+        server = new Server();
+    }
+
+    @After
+    public void tearDown() throws IOException {
+        if (client != null) {
+            client.close();
+        }
+        server.close();
+    }
+
+    private AndroidHTTPClient client(DefaultHTTPClientConfig config) {
+        client = AndroidHTTPClient.create(config);
+        return client;
+    }
+
+    private static Map<String, String> sdkHeaders() {
+        final Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-API-Key", "key");
+        headers.put("X-Application", "website");
+        headers.put("X-Environment", "production");
+        headers.put("X-Application-Version", "0");
+        headers.put("X-Agent", ABSmartlyAndroid.AGENT);
+        return headers;
+    }
+
+    private static Map<String, String> contextQuery() {
+        final Map<String, String> query = new LinkedHashMap<>();
+        query.put("application", "website");
+        query.put("environment", "production");
+        return query;
+    }
+
+    private static HTTPClient.Response await(CompletableFuture<HTTPClient.Response> future) throws Exception {
+        return future.get(20, TimeUnit.SECONDS);
+    }
+
+    private static Throwable failure(CompletableFuture<HTTPClient.Response> future) throws Exception {
+        try {
+            future.get(20, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            return e.getCause();
+        } catch (CancellationException e) {
+            return e;
+        }
+        fail("expected the request to fail");
+        return null;
+    }
+
+    @Test
+    public void getSendsTheSdkHeadersAndQueryWithoutABody() throws Exception {
+        server.replies.add(Reply.of(200, "OK", "application/json; charset=utf-8", "{\"experiments\":[]}"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .get(server.url("/v1/context"), contextQuery(), sdkHeaders()));
+
+        final Received request = server.next();
+        assertEquals("GET", request.method);
+        assertEquals("/v1/context?application=website&environment=production", request.target);
+        assertEquals("key", request.header("X-API-Key"));
+        assertEquals("website", request.header("X-Application"));
+        assertEquals("production", request.header("X-Environment"));
+        assertEquals("0", request.header("X-Application-Version"));
+        assertEquals(ABSmartlyAndroid.AGENT, request.header("X-Agent"));
+        assertEquals("identity", request.header("Accept-Encoding"));
+        assertNull(request.header("Content-Type"));
+        assertNull(request.header("Content-Length"));
+        assertNull(request.header("Cookie"));
+        assertNull(request.header("Cache-Control"));
+        assertNull(request.header("Pragma"));
+
+        assertEquals(200, response.getStatusCode());
+        assertEquals("OK", response.getStatusMessage());
+        assertEquals("application/json", response.getContentType());
+        assertArrayEquals("{\"experiments\":[]}".getBytes(StandardCharsets.UTF_8), response.getContent());
+    }
+
+    @Test
+    public void putSendsTheBodyAsJsonWithItsLength() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final byte[] body = "{\"hashed\":true,\"units\":[]}".getBytes(StandardCharsets.UTF_8);
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .put(server.url("/v1/context"), null, sdkHeaders(), body));
+
+        final Received request = server.next();
+        assertEquals("PUT", request.method);
+        assertEquals("/v1/context", request.target);
+        assertEquals("application/json; charset=UTF-8", request.header("Content-Type"));
+        assertEquals(String.valueOf(body.length), request.header("Content-Length"));
+        assertArrayEquals(body, request.body);
+        assertEquals(ABSmartlyAndroid.AGENT, request.header("X-Agent"));
+        assertEquals(200, response.getStatusCode());
+        assertNull(response.getContentType());
+        assertArrayEquals(new byte[0], response.getContent());
+    }
+
+    @Test
+    public void postSendsTheBodyAsJson() throws Exception {
+        server.replies.add(Reply.of(201, "Created", "application/json", "{}"));
+        final byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .post(server.url("/v1/context"), null, null, body));
+
+        final Received request = server.next();
+        assertEquals("POST", request.method);
+        assertEquals("application/json; charset=UTF-8", request.header("Content-Type"));
+        assertArrayEquals(body, request.body);
+        assertEquals(201, response.getStatusCode());
+    }
+
+    @Test
+    public void aCallerContentTypeIsKept() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/x-custom");
+        await(client(DefaultHTTPClientConfig.create()).put(server.url("/x"), null, headers, new byte[]{1}));
+        assertEquals("application/x-custom", server.next().header("Content-Type"));
+    }
+
+    @Test
+    public void queryValuesArePercentEncodedAndAppendedToAnExistingQuery() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final Map<String, String> query = new LinkedHashMap<>();
+        query.put("my app", "my app/é");
+        query.put("flag", null);
+        await(client(DefaultHTTPClientConfig.create()).get(server.url("/v1/context?x=1"), query, null));
+        assertEquals("/v1/context?x=1&my%20app=my%20app%2F%C3%A9&flag", server.next().target);
+    }
+
+    @Test
+    public void anEmptyPathIsSentAsSlash() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        await(client(DefaultHTTPClientConfig.create()).get(server.url(""), null, null));
+        assertEquals("/", server.next().target);
+        // The platform also requests "/" for a URL without a path, so check the URI as well, with
+        // a query, where Apache sends "/?a=1".
+        assertEquals("http://h:1/?a=1", AndroidHTTPClient.requestUri("http://h:1?a=1", null).toString());
+        final Map<String, String> query = new LinkedHashMap<>();
+        query.put("b", "2");
+        assertEquals("http://h:1/?b=2", AndroidHTTPClient.requestUri("http://h:1", query).toString());
+    }
+
+    @Test
+    public void aPutWithoutABodySendsTheQueryAsAForm() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final Map<String, String> query = new LinkedHashMap<>();
+        query.put("a b", "c&d");
+        await(client(DefaultHTTPClientConfig.create()).put(server.url("/x"), query, null, null));
+        final Received request = server.next();
+        assertEquals("/x", request.target);
+        assertEquals("application/x-www-form-urlencoded; charset=ISO-8859-1", request.header("Content-Type"));
+        assertEquals("a+b=c%26d", new String(request.body, StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    public void errorStatusesAreReturnedNotThrown() throws Exception {
+        server.replies.add(Reply.of(404, "Not Found", "text/plain", "missing"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .get(server.url("/v1/context"), null, null));
+        assertEquals(404, response.getStatusCode());
+        assertEquals("Not Found", response.getStatusMessage());
+        assertEquals("text/plain", response.getContentType());
+        assertArrayEquals("missing".getBytes(StandardCharsets.UTF_8), response.getContent());
+        assertEquals(1, server.arrivals.size());
+    }
+
+    @Test
+    public void a500IsNotRetried() throws Exception {
+        server.replies.add(Reply.of(500, "Internal Server Error", null, ""));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .get(server.url("/x"), null, null));
+        assertEquals(500, response.getStatusCode());
+        assertEquals(1, server.arrivals.size());
+    }
+
+    // As DefaultHTTPClient, the message is the standard English phrase for the status code, not
+    // the one the server sent.
+    @Test
+    public void theStatusMessageIsTheStandardPhraseForTheCode() throws Exception {
+        server.replies.add(Reply.of(500, "Something Else", null, ""));
+        server.replies.add(Reply.of(302, "Found", null, ""));
+        server.replies.add(Reply.of(299, "Custom", null, ""));
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create());
+        assertEquals("Internal Server Error", await(http.get(server.url("/x"), null, null)).getStatusMessage());
+        assertEquals("Moved Temporarily", await(http.get(server.url("/x"), null, null)).getStatusMessage());
+        assertNull(await(http.get(server.url("/x"), null, null)).getStatusMessage());
+    }
+
+    @Test
+    public void noContentHasNoContentTypeOrContent() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .get(server.url("/x"), null, null));
+        assertEquals(204, response.getStatusCode());
+        assertNull(response.getContentType());
+        assertNull(response.getContent());
+    }
+
+    @Test
+    public void a502And503AreRetriedUpToMaxRetriesWithDoublingDelays() throws Exception {
+        // maxRetries 3, retryInterval 85 ms: retryIntervalUs = 2000 * 80 / 8 = 20000, so the waits
+        // are 5 + 20, 5 + 40 and 5 + 80 ms, as DefaultHTTPClientRetryStrategy computes them.
+        server.replies.add(Reply.of(502, "Bad Gateway", null, ""));
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.of(200, "OK", null, "done"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create()
+                .setMaxRetries(3).setRetryInterval(85)).get(server.url("/x"), null, null));
+        assertEquals(200, response.getStatusCode());
+        assertEquals(4, server.arrivals.size());
+        final long[] expected = {25, 45, 85};
+        for (int i = 0; i < expected.length; ++i) {
+            final long gapMs = TimeUnit.NANOSECONDS.toMillis(server.arrivals.get(i + 1) - server.arrivals.get(i));
+            assertTrue("retry " + (i + 1) + " waited " + gapMs + " ms, expected at least " + expected[i],
+                    gapMs >= expected[i]);
+        }
+    }
+
+    @Test
+    public void the503AfterTheLastRetryIsReturned() throws Exception {
+        for (int i = 0; i < 3; ++i) {
+            server.replies.add(Reply.of(503, "Service Unavailable", null, "busy"));
+        }
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create()
+                .setMaxRetries(2).setRetryInterval(5)).get(server.url("/x"), null, null));
+        assertEquals(503, response.getStatusCode());
+        assertEquals("Service Unavailable", response.getStatusMessage());
+        assertEquals(3, server.arrivals.size());
+    }
+
+    @Test
+    public void aPutIsRetriedWithItsBody() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final byte[] body = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
+        await(client(DefaultHTTPClientConfig.create().setRetryInterval(5)).put(server.url("/x"), null, null, body));
+        assertArrayEquals(body, server.next().body);
+        assertArrayEquals(body, server.next().body);
+    }
+
+    // Counted with a PUT: the platform never resends a request body on its own (see the class
+    // documentation for a GET).
+    @Test
+    public void ioFailuresAreRetriedThenReported() throws Exception {
+        final byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        assertEquals(200, await(client(DefaultHTTPClientConfig.create().setMaxRetries(2))
+                .put(server.url("/x"), null, null, body)).getStatusCode());
+        assertEquals(3, server.arrivals.size());
+
+        server.arrivals.clear();
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.drop());
+        final Throwable failure = failure(client.put(server.url("/x"), null, null, body));
+        assertTrue(String.valueOf(failure), failure instanceof IOException);
+        assertEquals(3, server.arrivals.size());
+    }
+
+    @Test
+    public void zeroMaxRetriesSendsOnce() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create().setMaxRetries(0))
+                .get(server.url("/x"), null, null));
+        assertEquals(503, response.getStatusCode());
+        assertEquals(1, server.arrivals.size());
+    }
+
+    @Test
+    public void aConnectionRefusalFailsWithAnIOException() throws Exception {
+        final String url = server.url("/x");
+        server.close();
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setMaxRetries(1))
+                .get(url, null, null));
+        assertTrue(String.valueOf(failure), failure instanceof IOException);
+    }
+
+    @Test
+    public void redirectsAreFollowedKeepingMethodAndBodyFor307() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        await(client(DefaultHTTPClientConfig.create()).put(server.url("/x"), null, sdkHeaders(), body));
+        server.next();
+        final Received redirected = server.next();
+        assertEquals("PUT", redirected.method);
+        assertEquals("/moved", redirected.target);
+        assertArrayEquals(body, redirected.body);
+        assertEquals("key", redirected.header("X-API-Key"));
+    }
+
+    @Test
+    public void a303TurnsAPutIntoAGetWithoutTheOriginalHeaders() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 303 See Other\r\nLocation: /other\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        await(client(DefaultHTTPClientConfig.create()).put(server.url("/x"), null, sdkHeaders(), new byte[]{1}));
+        server.next();
+        final Received redirected = server.next();
+        assertEquals("GET", redirected.method);
+        assertEquals("/other", redirected.target);
+        assertNull(redirected.header("X-API-Key"));
+        assertNull(redirected.header("Content-Length"));
+    }
+
+    @Test
+    public void a302TurnsAPostIntoAGetWithoutTheBody() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /found\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        await(client(DefaultHTTPClientConfig.create()).post(server.url("/x"), null, null, new byte[]{1, 2}));
+        server.next();
+        final Received redirected = server.next();
+        assertEquals("GET", redirected.method);
+        assertEquals("/found", redirected.target);
+        assertEquals(0, redirected.body.length);
+    }
+
+    @Test
+    public void a302KeepsAPutWithItsBody() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /found\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        await(client(DefaultHTTPClientConfig.create()).put(server.url("/x"), null, null, new byte[]{1, 2}));
+        server.next();
+        final Received redirected = server.next();
+        assertEquals("PUT", redirected.method);
+        assertArrayEquals(new byte[]{1, 2}, redirected.body);
+    }
+
+    @Test
+    public void aRedirectWithoutLocationIsReturned() throws Exception {
+        server.replies.add(Reply.of(302, "Found", null, ""));
+        assertEquals(302, await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null))
+                .getStatusCode());
+    }
+
+    @Test
+    public void aCircularRedirectFails() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.net.ProtocolException);
+        assertTrue(failure.getMessage(), failure.getMessage().startsWith("Circular redirect"));
+    }
+
+    @Test
+    public void anUnsupportedResponseCharsetFailsTheRequest() throws Exception {
+        server.replies.add(Reply.of(200, "OK", "application/json; charset=no-such-charset", "{}"));
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.nio.charset.UnsupportedCharsetException);
+    }
+
+    @Test
+    public void theMimeTypeIsReturnedAsSent() {
+        assertEquals("application/JSON", AndroidHTTPClient.mimeType("application/JSON; charset=utf-8"));
+        assertEquals("text/plain", AndroidHTTPClient.mimeType(" text/plain "));
+        assertNull(AndroidHTTPClient.mimeType(""));
+        assertNull(AndroidHTTPClient.mimeType(null));
+    }
+
+    @Test
+    public void aMalformedUrlThrowsSynchronously() {
+        try {
+            client(DefaultHTTPClientConfig.create()).get("http://bad host/x", null, null);
+            fail("expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+        }
+    }
+
+    @Test
+    public void aNegativeTimeoutIsRejected() {
+        try {
+            AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setConnectTimeout(-1));
+            fail("expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+        }
+        try {
+            AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setConnectionRequestTimeout(-1));
+            fail("expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+        }
+    }
+
+    @Test
+    public void theSecurityProviderIsUsedForTls() {
+        final String marker = "test provider asked for an SSLContext";
+        final Provider provider = new Provider("ABSmartlyTestTLS", 1.0, "test TLS provider") {
+            {
+                putService(new Service(this, "SSLContext", "TLS", "unused", null, null) {
+                    @Override
+                    public Object newInstance(Object constructorParameter) throws NoSuchAlgorithmException {
+                        throw new NoSuchAlgorithmException(marker);
+                    }
+                });
+            }
+        };
+        try {
+            AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setSecurityProvider(provider));
+            fail("expected SecurityException");
+        } catch (SecurityException e) {
+            assertEquals("Error initializing SSL context", e.getMessage());
+            boolean found = false;
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                found |= t.getMessage() != null && t.getMessage().contains(marker);
+            }
+            assertTrue("the configured provider was not used: " + e, found);
+        }
+    }
+
+    @Test
+    public void aRequestAfterCloseIsCancelled() throws Exception {
+        client(DefaultHTTPClientConfig.create()).close();
+        final Throwable failure = failure(client.get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertEquals("Request execution cancelled", failure.getMessage());
+        assertTrue(server.arrivals.isEmpty());
+    }
+
+    @Test
+    public void aRetryAfterCloseIsCancelled() throws Exception {
+        // The first attempt gets a 503 while the client closes; the retry is not sent.
+        server.replies.add(Reply.of(503, "Service Unavailable", null, "").delayed(300));
+        final CompletableFuture<HTTPClient.Response> future = client(DefaultHTTPClientConfig.create()
+                .setRetryInterval(2000)).get(server.url("/x"), null, null);
+        server.next();
+        client.close();
+        final Throwable failure = failure(future);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertEquals(1, server.arrivals.size());
+    }
+
+    @Test
+    public void closeWaitsForARequestInProgress() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, "late").delayed(300));
+        final CompletableFuture<HTTPClient.Response> future = client(DefaultHTTPClientConfig.create())
+                .get(server.url("/x"), null, null);
+        server.next();
+        client.close();
+        assertEquals(200, await(future).getStatusCode());
+    }
+
+    @Test
+    public void theConnectionRequestTimeoutLimitsTheWaitForAConnection() throws Exception {
+        // 20 slow requests hold every connection of the route; the 21st cannot get one within the
+        // 50 ms connection request timeout and fails without being sent or retried.
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setConnectionRequestTimeout(50));
+        final List<CompletableFuture<HTTPClient.Response>> slow = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            server.replies.add(Reply.of(200, "OK", null, "").delayed(1500));
+            slow.add(http.get(server.url("/slow"), null, null));
+        }
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            server.next();
+        }
+        final Throwable failure = failure(http.get(server.url("/blocked"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof TimeoutException);
+        for (final CompletableFuture<HTTPClient.Response> request : slow) {
+            assertEquals(200, await(request).getStatusCode());
+        }
+        assertFalse(server.received.iterator().hasNext());
+    }
+}

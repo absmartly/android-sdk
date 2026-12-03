@@ -60,8 +60,8 @@ public class PlatformContractTest {
     }
 
     // Without these, a minified app drops or renames the JSON model classes Jackson binds by
-    // reflection, or fails R8 with "Missing class" for optional dependencies of Jackson, httpclient5
-    // and slf4j-api that are not on Android. checkConsumerProguardRules checks that the release AAR
+    // reflection, or fails R8 with "Missing class" for optional dependencies of Jackson and
+    // slf4j-api that are not on Android. checkConsumerProguardRules checks that the release AAR
     // packages every rule of this file.
     @Test
     public void consumerRulesKeepModelsAndSilenceOptionalClasses() throws IOException {
@@ -77,8 +77,6 @@ public class PlatformContractTest {
                 "-keep class com.fasterxml.jackson.** { *; }",
                 "-dontwarn java.beans.ConstructorProperties",
                 "-dontwarn java.beans.Transient",
-                "-dontwarn org.conscrypt.Conscrypt",
-                "-dontwarn org.ietf.jgss.**",
                 "-dontwarn org.slf4j.impl.StaticLoggerBinder"}) {
             assertTrue(rule, rules.contains(rule));
         }

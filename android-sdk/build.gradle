@@ -43,13 +43,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
-    // Packages the instrumented-test APK only; a library's packaging options do not reach apps.
-    // httpclient5, httpcore5 and httpcore5-h2 each ship a META-INF/DEPENDENCIES file.
-    packaging {
-        resources {
-            excludes += ['META-INF/DEPENDENCIES']
-        }
-    }
     testOptions {
         unitTests {
             includeAndroidResources = true
@@ -81,7 +74,12 @@ dependencies {
     // core-api is the Java 8 / Android API 24+ build of the Java SDK core: its futures are the
     // platform java.util.concurrent.CompletableFuture. 1.10.0 adds switchback serving. Use only
     // one of core-api and core-api-java6: they hold the same classes.
-    api 'com.absmartly.sdk:core-api:1.10.0'
+    api('com.absmartly.sdk:core-api:1.10.0') {
+        // The SDK's AndroidHTTPClient replaces core-api's DefaultHTTPClient, so these are not
+        // needed, and their META-INF/DEPENDENCIES files collide when an app is packaged.
+        exclude group: 'org.apache.httpcomponents.client5'
+        exclude group: 'org.apache.httpcomponents.core5'
+    }
     // Jackson 2.14+ introspection calls Constructor/Method.getParameterCount(), which is
     // unavailable before Android API 26. The SDK declares minSdk 24, so the dependency is
     // pinned to the latest 2.13.x line (last release compatible with API 24-25), which is newer
