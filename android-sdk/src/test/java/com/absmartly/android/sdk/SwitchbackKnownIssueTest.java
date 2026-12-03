@@ -79,6 +79,7 @@ public class SwitchbackKnownIssueTest {
         final com.absmartly.sdk.Context context = context();
         context.setAttribute("city", "once-a-2");
         assertEquals(2, context.peekTreatment(EXPERIMENT));
+        assertEquals(0, context.getPendingCount());
         context.setAttribute("city", "once-b-18");
         assertEquals(2, context.getTreatment(EXPERIMENT));
         context.publish();
