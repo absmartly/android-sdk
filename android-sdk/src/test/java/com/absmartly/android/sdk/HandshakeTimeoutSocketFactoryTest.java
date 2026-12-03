@@ -274,4 +274,87 @@ public class HandshakeTimeoutSocketFactoryTest {
         assertTrue(delegate.socket.notified.await(5, TimeUnit.SECONDS));
         assertEquals(0, delegate.socket.getSoTimeout());
     }
+
+    // A connection the JDK opens inside getResponseCode() to resend a GET layers its TLS socket
+    // after connect() returned; exchange() clears the hand-off when the request ends, so the next
+    // request on the same pooled thread does not find that socket.
+    @Test
+    public void aSocketLayeredDuringTheResponseIsNotLeftOnThePooledThread() throws Exception {
+        final FixedFactory delegate = new FixedFactory();
+        final AndroidHTTPClient.HandshakeTimeoutSocketFactory factory =
+                new AndroidHTTPClient.HandshakeTimeoutSocketFactory(delegate, 700);
+        final List<Thread> threads = new ArrayList<>();
+        final List<Object> leftOver = new ArrayList<>();
+        final java.net.URLStreamHandler handler = new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(java.net.URL url) {
+                // Opened before exchange() touches the hand-off, so this sees what the thread holds.
+                synchronized (threads) {
+                    threads.add(Thread.currentThread());
+                    leftOver.add(AndroidHTTPClient.HandshakeTimeoutSocketFactory.LAYERED.get());
+                }
+                return new javax.net.ssl.HttpsURLConnection(url) {
+                    @Override
+                    public void connect() {
+                        connected = true;
+                    }
+
+                    @Override
+                    public int getResponseCode() throws IOException {
+                        // The resend: a new TLS connection layered while the response is read.
+                        getSSLSocketFactory().createSocket(new Socket(), url.getHost(), 443, true);
+                        return 204;
+                    }
+
+                    @Override
+                    public void disconnect() {
+                    }
+
+                    @Override
+                    public boolean usingProxy() {
+                        return false;
+                    }
+
+                    @Override
+                    public String getCipherSuite() {
+                        return null;
+                    }
+
+                    @Override
+                    public java.security.cert.Certificate[] getLocalCertificates() {
+                        return null;
+                    }
+
+                    @Override
+                    public java.security.cert.Certificate[] getServerCertificates() {
+                        return null;
+                    }
+                };
+            }
+        };
+        final AndroidHTTPClient client = AndroidHTTPClient.create(
+                com.absmartly.sdk.DefaultHTTPClientConfig.create().setMaxRetries(0), handler, factory);
+        try {
+            // Sequential requests: the cached pool hands each one to the thread the previous one
+            // ran on once that thread is idle again; retry until it has.
+            boolean reused = false;
+            for (int i = 0; i < 50 && !reused; i++) {
+                assertEquals(204, client.get("https://example.com/x", null, null).get(10, TimeUnit.SECONDS)
+                        .getStatusCode());
+                synchronized (threads) {
+                    final int n = threads.size();
+                    reused = n >= 2 && threads.get(n - 1) == threads.get(n - 2);
+                }
+                Thread.sleep(20);
+            }
+            assertTrue("no request ran on a reused pooled thread", reused);
+            synchronized (threads) {
+                for (final Object socket : leftOver) {
+                    assertEquals("a pooled thread kept the previous request's layered socket", null, socket);
+                }
+            }
+        } finally {
+            client.close();
+        }
+    }
 }
