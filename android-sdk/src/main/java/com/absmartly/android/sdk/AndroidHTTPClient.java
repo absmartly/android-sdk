@@ -193,7 +193,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         REASON_PHRASES.put(511, "Network Authentication Required");
     }
 
-    private final SSLSocketFactory sslSocketFactory;
+    private volatile SSLSocketFactory sslSocketFactory;
     private final int connectTimeoutMs;
     private final long connectionRequestTimeoutMs;
     private final int maxRetries;
@@ -587,7 +587,19 @@ public final class AndroidHTTPClient implements HTTPClient {
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(request.body.content.length);
             }
-            connection.connect();
+            HandshakeTimeoutSocketFactory.LAYERED.remove();
+            try {
+                connection.connect();
+            } finally {
+                // The connection's handshake is done (or failed) when connect() returns. The JDK
+                // runs handshake listeners on another thread, which can be late for the first read,
+                // so the timeout is cleared here too.
+                final Socket layered = HandshakeTimeoutSocketFactory.LAYERED.get();
+                HandshakeTimeoutSocketFactory.LAYERED.remove();
+                if (layered != null && !layered.isClosed()) {
+                    layered.setSoTimeout(0);
+                }
+            }
             if (request.body != null) {
                 final OutputStream out = connection.getOutputStream();
                 try {
@@ -691,6 +703,11 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // For tests: the TLS socket factory connections use.
+    void sslSocketFactoryForTests(@NonNull SSLSocketFactory factory) {
+        this.sslSocketFactory = factory;
+    }
+
     // A blocked socket read ignores interrupts, so the connections are closed as well.
     private void cancelInProgress() {
         executor.shutdownNow();
@@ -707,11 +724,17 @@ public final class AndroidHTTPClient implements HTTPClient {
     // changing how the platform sets up and verifies TLS. The platform connects a plain socket and
     // layers TLS over it through createSocket(socket, host, port, autoClose); the TLS socket gets
     // the connect timeout as its read timeout until its handshake completes, then none (Apache sets
-    // no response timeout). That also holds for a connection the JDK opens inside
-    // getResponseCode() to resend a GET. The handshake itself stays with the platform, which
+    // no response timeout). exchange() clears it when connect() returns; a handshake listener
+    // clears it for a connection the JDK opens inside getResponseCode() to resend a GET. The JDK
+    // runs that listener on another thread, so a resent GET whose response comes back within
+    // moments of the handshake, and later than the connect timeout, can still time out there; on
+    // Android the listener runs in the handshake. The handshake itself stays with the platform, which
     // configures the socket and checks the host name first. Unconnected sockets are not supported,
     // so the JDK also takes the layered path.
     static final class HandshakeTimeoutSocketFactory extends SSLSocketFactory {
+        // The TLS socket the current thread's connect() layered, for exchange() to clear.
+        static final ThreadLocal<Socket> LAYERED = new ThreadLocal<>();
+
         private final SSLSocketFactory delegate;
         private final int handshakeTimeoutMs;
 
@@ -734,6 +757,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                     }
                 });
             }
+            LAYERED.set(socket);
             return socket;
         }
 
