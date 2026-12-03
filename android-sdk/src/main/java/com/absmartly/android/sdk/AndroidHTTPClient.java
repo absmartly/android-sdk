@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.net.HttpRetryException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ProtocolException;
@@ -84,10 +85,11 @@ import javax.net.ssl.SSLSocketFactory;
  *   <li>The platform consults the app-wide {@link java.net.CookieHandler} and
  *   {@link java.net.Authenticator}, which no connection can opt out of. With a CookieHandler
  *   installed, cookies a server sets are stored there and sent with later requests to that host;
- *   Apache keeps no cookies. With an Authenticator installed, a 401 or 407 asking for credentials
- *   gets the Authenticator's answer and is sent again, about 20 times at most, after which the
- *   JDK returns the last response and Android fails the request; Apache returns the first
- *   response.</li>
+ *   Apache keeps no cookies. With an Authenticator installed, a GET answered with a 401 or 407
+ *   asking for credentials is sent again with the Authenticator's answer, about 20 times at most,
+ *   after which the JDK returns the last response and Android fails the request. A PUT or POST
+ *   is not sent again: the JDK returns the response, and Android fails the request with an
+ *   {@link HttpRetryException}, which is not retried. Apache returns the first response.</li>
  * </ul>
  *
  * <p>Use it wherever core-api would create a {@code DefaultHTTPClient}, for example
@@ -427,8 +429,10 @@ public final class AndroidHTTPClient implements HTTPClient {
             final Exchange exchange;
             try {
                 exchange = executeOnce(current);
-            } catch (MalformedResponseException e) {
-                // Apache does not retry a response it cannot parse (a ParseException).
+            } catch (MalformedResponseException | HttpRetryException e) {
+                // Apache does not retry a response it cannot parse (a ParseException). Android
+                // throws HttpRetryException when a response asks it to resend a streamed body,
+                // which Apache would have returned instead of sending the body again.
                 throw e;
             } catch (IOException e) {
                 if (closed || execCount > maxRetries) {

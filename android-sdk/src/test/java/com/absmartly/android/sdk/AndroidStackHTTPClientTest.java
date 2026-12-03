@@ -137,6 +137,34 @@ public class AndroidStackHTTPClientTest {
         assertEquals(1, server.arrivals.size());
     }
 
+    // With an app Authenticator, Android will not resend a streamed PUT for a 401 and fails it;
+    // that is not retried, so the publish is sent once, as with Apache.
+    @Test
+    public void aPutAnsweredWithAnAuthenticationChallengeIsSentOnce() throws Exception {
+        java.net.Authenticator.setDefault(new java.net.Authenticator() {
+            @Override
+            protected java.net.PasswordAuthentication getPasswordAuthentication() {
+                return new java.net.PasswordAuthentication("user", "secret".toCharArray());
+            }
+        });
+        try {
+            for (int i = 0; i < 4; i++) {
+                server.replies.add(AndroidHTTPClientTest.Reply.raw(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n"));
+            }
+            try {
+                await(client.put(server.url("/x"), null, null, "{}".getBytes(StandardCharsets.UTF_8)));
+                org.junit.Assert.fail("expected the request to fail");
+            } catch (java.util.concurrent.ExecutionException e) {
+                org.junit.Assert.assertTrue(String.valueOf(e.getCause()),
+                        e.getCause() instanceof java.net.HttpRetryException);
+            }
+            assertEquals(1, server.arrivals.size());
+        } finally {
+            java.net.Authenticator.setDefault(null);
+        }
+    }
+
     // A server that accepts TCP and never answers the TLS handshake: the connect timeout ends each
     // attempt and the request is retried, as with Apache.
     @Test
