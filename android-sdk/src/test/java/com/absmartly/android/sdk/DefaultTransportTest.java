@@ -21,8 +21,9 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * ABSmartlyAndroid with its default transport against a local collector, under Robolectric: the
- * context is fetched and the exposure published through AndroidHTTPClient on Android's
- * HttpURLConnection, with core-api's requests.
+ * context is fetched and the exposure published through AndroidHTTPClient, with core-api's
+ * requests. Robolectric's HttpURLConnection is the JDK's; AndroidStackHTTPClientTest runs the
+ * client on Android's own.
  */
 @RunWith(RobolectricTestRunner.class)
 public class DefaultTransportTest {

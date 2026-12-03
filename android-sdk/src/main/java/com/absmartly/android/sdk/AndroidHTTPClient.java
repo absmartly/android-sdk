@@ -12,11 +12,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.ProtocolException;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.net.URLStreamHandler;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
@@ -46,18 +49,24 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * The SDK's default {@link HTTPClient}, on the platform {@link HttpURLConnection}. It behaves like
- * core-api's {@code DefaultHTTPClient}, which runs on Apache HttpClient 5: the same request line,
- * headers and body, the same retries of I/O failures and 502/503 responses with the same delays,
- * the same redirects, the same response mapping and the same connection limits. The Apache
- * libraries are not dependencies of this SDK.
+ * The SDK's default {@link HTTPClient}, on the platform {@link HttpURLConnection}. It follows
+ * core-api's {@code DefaultHTTPClient}, which runs on Apache HttpClient 5, in what the SDK and the
+ * collector see: the request line and query encoding, the headers and body core-api passes, the
+ * retries of I/O failures and of 502/503 responses with DefaultHTTPClientRetryStrategy's delays,
+ * redirects, the connect, TLS handshake and connection request timeouts, and the status code,
+ * status message (Apache's standard English phrase), content type and content of the response.
+ * Its exceptions are the platform's, not Apache's. The Apache libraries are not dependencies of
+ * this SDK.
  *
- * <p>What differs from Apache, all on the transport level:
+ * <p>Other differences from Apache, all on the transport level:
  * <ul>
  *   <li>Requests ask for {@code Accept-Encoding: identity} (Apache sends no Accept-Encoding,
  *   which means the same), so that Android's connection does not ask for gzip. A caller's
  *   Accept-Encoding header is sent instead.</li>
- *   <li>User-Agent, Accept and connection management headers are the platform's.</li>
+ *   <li>User-Agent, Accept and connection management headers are the platform's, and the
+ *   platform encodes header values and paths.</li>
+ *   <li>The platform applies the app's cleartext policy to {@code http://} URLs on Android 9
+ *   (API 28) and later; Apache does not consult it.</li>
  *   <li>When a connection drops after a GET was sent and before its response arrives, the
  *   platform may send the GET once more on a new connection before reporting the failure (the JDK
  *   always does; Android does when the connection was a reused one), and the retry loop counts
@@ -76,7 +85,7 @@ public final class AndroidHTTPClient implements HTTPClient {
     /** A client with {@link DefaultHTTPClientConfig}'s defaults. */
     @NonNull
     public static AndroidHTTPClient create() {
-        return new AndroidHTTPClient(DefaultHTTPClientConfig.create());
+        return new AndroidHTTPClient(DefaultHTTPClientConfig.create(), null);
     }
 
     /**
@@ -90,14 +99,21 @@ public final class AndroidHTTPClient implements HTTPClient {
      */
     @NonNull
     public static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config) {
-        return new AndroidHTTPClient(config);
+        return new AndroidHTTPClient(config, null);
+    }
+
+    // For tests: open connections with this handler instead of the platform default, for example
+    // Android's own HTTP stack under Robolectric, whose default is the JDK's.
+    @NonNull
+    static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler) {
+        return new AndroidHTTPClient(config, handler);
     }
 
     // Apache's pool limits and redirect cap, as DefaultHTTPClient configures them.
     static final int MAX_CONNECTIONS_TOTAL = 200;
     static final int MAX_CONNECTIONS_PER_ROUTE = 20;
     static final int MAX_REDIRECTS = 50;
-    private static final long CLOSE_GRACE_MS = 5000;
+    static final long CLOSE_GRACE_MS = 5000;
     private static final int MIN_RETRY_INTERVAL = 5;
     private static final String JSON_CONTENT_TYPE = "application/json; charset=UTF-8";
     private static final String FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=ISO-8859-1";
@@ -178,19 +194,24 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final int maxRetries;
     private final long retryIntervalUs;
     private final ExecutorService executor;
+    @Nullable
+    private final URLStreamHandler handler;
+    // How long close() waits for requests in progress; tests shorten it.
+    long closeGraceMs = CLOSE_GRACE_MS;
     private final Semaphore totalConnections = new Semaphore(MAX_CONNECTIONS_TOTAL, true);
     private final Map<String, Semaphore> routeConnections = new HashMap<>();
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
 
-    private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config) {
-        this.sslSocketFactory = sslContext(config.getSecurityProvider()).getSocketFactory();
+    private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler) {
+        this.handler = handler;
         this.connectTimeoutMs = (int) Math.min(Integer.MAX_VALUE,
                 notNegative(config.getConnectTimeout(), "duration"));
+        this.sslSocketFactory = new HandshakeTimeoutSocketFactory(
+                sslContext(config.getSecurityProvider()).getSocketFactory(), connectTimeoutMs);
         this.connectionRequestTimeoutMs = notNegative(config.getConnectionRequestTimeout(), "duration");
         this.maxRetries = config.getMaxRetries();
-        this.retryIntervalUs = Math.max(0,
-                (2000 * (config.getRetryInterval() - MIN_RETRY_INTERVAL)) / (1L << maxRetries));
+        this.retryIntervalUs = retryIntervalUs(config.getRetryInterval(), maxRetries);
         this.executor = Executors.newCachedThreadPool(new ThreadFactory() {
             private final AtomicInteger count = new AtomicInteger();
 
@@ -361,20 +382,47 @@ public final class AndroidHTTPClient implements HTTPClient {
         return future;
     }
 
-    // Apache's AsyncRedirectExec around its AsyncHttpRequestRetryExec: a redirect with a Location
-    // is followed up to 50 times, never in a circle, keeping the original request's method,
-    // headers and body, except that 301/302 (for POST) and 303 (for other than GET/HEAD) turn it
-    // into a new GET without the original headers or body. Retries count across the redirects of
-    // one request.
+    // Apache's exec chain for one request: AsyncRedirectExec around AsyncHttpRequestRetryExec,
+    // with core-api's DefaultHTTPClientRetryStrategy.
+    //
+    // Redirects: a redirect with a Location is followed up to 50 times, never in a circle, keeping
+    // the original request's method, headers and body, except that 301/302 (for POST) and 303 (for
+    // other than GET/HEAD) turn it into a new GET without the original headers or body.
+    //
+    // Retries: an I/O failure, or a 502 or 503 response, is retried while the execution count,
+    // shared by all attempts and redirects of the request, is at most maxRetries. A response retry
+    // waits 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure is
+    // retried at once. Apache runs a retry from the start of the chain, so the redirect count and
+    // the visited locations start over with the retried request.
     private Response followRedirects(Request original) throws Exception {
-        final AtomicInteger execCount = new AtomicInteger(1);
+        int execCount = 1;
         final Set<URI> redirectLocations = new HashSet<>();
         Request current = original;
         int redirectCount = 0;
         while (true) {
-            final Exchange exchange = executeWithRetries(current, execCount);
-            final String location = exchange.location;
+            checkOpen();
+            final Exchange exchange;
+            try {
+                exchange = executeOnce(current);
+            } catch (IOException e) {
+                if (closed || execCount > maxRetries) {
+                    throw e;
+                }
+                execCount++;
+                redirectCount = 0;
+                redirectLocations.clear();
+                continue;
+            }
             final int code = exchange.response.getStatusCode();
+            if ((code == 502 || code == 503) && execCount <= maxRetries) {
+                final long delayMs = retryDelayMs(execCount, retryIntervalUs);
+                execCount++;
+                sleep(delayMs);
+                redirectCount = 0;
+                redirectLocations.clear();
+                continue;
+            }
+            final String location = exchange.location;
             if (location == null || !isRedirect(code)) {
                 return exchange.response;
             }
@@ -398,13 +446,24 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // DefaultHTTPClientRetryStrategy: retryIntervalUs = max(0, 2000 * (retryInterval - 5) /
+    // 2^maxRetries), and the wait before attempt execCount + 1 is 5 + 2^(execCount - 1) *
+    // retryIntervalUs / 1000 ms.
+    static long retryIntervalUs(long retryIntervalMs, int maxRetries) {
+        return Math.max(0, (2000 * (retryIntervalMs - MIN_RETRY_INTERVAL)) / (1L << maxRetries));
+    }
+
+    static long retryDelayMs(int execCount, long retryIntervalUs) {
+        return MIN_RETRY_INTERVAL + (((1L << (execCount - 1)) * retryIntervalUs) / 1000);
+    }
+
     private static boolean isRedirect(int code) {
         return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
     }
 
     // Apache's DefaultRedirectStrategy: the normalized Location with a lower-case host, resolved
     // against the request URI when relative.
-    private static URI locationUri(URI requestUri, String location) throws ProtocolException {
+    static URI locationUri(URI requestUri, String location) throws ProtocolException {
         try {
             URI uri = new URI(location).normalize();
             if (uri.getHost() != null) {
@@ -422,39 +481,14 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // core-api's DefaultHTTPClientRetryStrategy as Apache applies it: an I/O failure, or a 502 or
-    // 503 response, is retried while the execution count is at most maxRetries. A response retry
-    // waits 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure
-    // retries after the last response retry's delay, or at once.
-    private Exchange executeWithRetries(Request request, AtomicInteger execCount) throws Exception {
-        long delayMs = 0;
-        while (true) {
-            final Exchange exchange;
-            try {
-                exchange = executeOnce(request);
-            } catch (IOException e) {
-                if (closed || execCount.get() > maxRetries) {
-                    throw e;
-                }
-                execCount.incrementAndGet();
-                sleep(delayMs);
-                continue;
-            }
-            final int code = exchange.response.getStatusCode();
-            if ((code == 502 || code == 503) && execCount.get() <= maxRetries) {
-                delayMs = MIN_RETRY_INTERVAL + (((1L << (execCount.get() - 1)) * retryIntervalUs) / 1000);
-                execCount.incrementAndGet();
-                sleep(delayMs);
-                continue;
-            }
-            return exchange;
+    private void checkOpen() {
+        if (closed) {
+            throw new CancellationException("Request execution cancelled");
         }
     }
 
     private void sleep(long delayMs) throws InterruptedException {
-        if (closed) {
-            throw new CancellationException("Request execution cancelled");
-        }
+        checkOpen();
         if (delayMs > 0) {
             Thread.sleep(delayMs);
         }
@@ -498,7 +532,7 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private Exchange exchange(Request request) throws IOException {
-        final URL url = request.uri.toURL();
+        final URL url = handler != null ? new URL(null, request.uri.toString(), handler) : request.uri.toURL();
         final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         synchronized (openConnections) {
             openConnections.add(connection);
@@ -537,6 +571,18 @@ public final class AndroidHTTPClient implements HTTPClient {
                 // never resends the body on its own; only the retry loop here does.
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(request.body.content.length);
+            }
+            HandshakeTimeoutSocketFactory.LAYERED.remove();
+            try {
+                connection.connect();
+            } finally {
+                final Socket layered = HandshakeTimeoutSocketFactory.LAYERED.get();
+                HandshakeTimeoutSocketFactory.LAYERED.remove();
+                if (layered != null && !layered.isClosed()) {
+                    layered.setSoTimeout(0);
+                }
+            }
+            if (request.body != null) {
                 final OutputStream out = connection.getOutputStream();
                 try {
                     out.write(request.body.content);
@@ -574,6 +620,13 @@ public final class AndroidHTTPClient implements HTTPClient {
             int read;
             while ((read = in.read(buffer)) != -1) {
                 bytes.write(buffer, 0, read);
+            }
+            // A connection that closes before the declared length is an I/O failure for Apache;
+            // the JDK's stream reports it as a normal end of the body.
+            final long declared = connection.getContentLengthLong();
+            if (declared >= 0 && bytes.size() < declared && connection.getHeaderField("Content-Encoding") == null) {
+                throw new IOException("Premature end of Content-Length delimited message body (expected: "
+                        + declared + "; received: " + bytes.size() + ")");
             }
             return bytes.toByteArray();
         } finally {
@@ -620,7 +673,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         closed = true;
         executor.shutdown();
         try {
-            if (!executor.awaitTermination(CLOSE_GRACE_MS, TimeUnit.MILLISECONDS)) {
+            if (!executor.awaitTermination(closeGraceMs, TimeUnit.MILLISECONDS)) {
                 cancelInProgress();
             }
         } catch (InterruptedException e) {
@@ -638,6 +691,68 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
         for (final HttpURLConnection connection : connections) {
             connection.disconnect();
+        }
+    }
+
+    // Bounds the TLS handshake by the connect timeout, as Apache's SSLIOSession does, without
+    // changing how the platform sets up and verifies TLS. The platform connects a plain socket and
+    // layers TLS over it through createSocket(socket, host, port, autoClose); the TLS socket gets
+    // the connect timeout as its read timeout, and exchange() clears it once the connection is up
+    // (Apache sets no response timeout). The handshake itself stays with the platform, which
+    // configures the socket and checks the host name first. Unconnected sockets are not supported,
+    // so the JDK also takes the layered path.
+    static final class HandshakeTimeoutSocketFactory extends SSLSocketFactory {
+        // The TLS socket the current thread's connection layered, for exchange() to clear.
+        static final ThreadLocal<Socket> LAYERED = new ThreadLocal<>();
+
+        private final SSLSocketFactory delegate;
+        private final int handshakeTimeoutMs;
+
+        HandshakeTimeoutSocketFactory(SSLSocketFactory delegate, int handshakeTimeoutMs) {
+            this.delegate = delegate;
+            this.handshakeTimeoutMs = handshakeTimeoutMs;
+        }
+
+        private Socket bound(Socket socket) throws IOException {
+            socket.setSoTimeout(handshakeTimeoutMs);
+            LAYERED.set(socket);
+            return socket;
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket(Socket socket, String host, int port, boolean autoClose) throws IOException {
+            return bound(delegate.createSocket(socket, host, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return bound(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return bound(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return bound(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
+                throws IOException {
+            return bound(delegate.createSocket(address, port, localAddress, localPort));
         }
     }
 

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.URI;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -340,6 +341,9 @@ public class AndroidHTTPClientTest {
         query.put("flag", null);
         await(client(DefaultHTTPClientConfig.create()).get(server.url("/v1/context?x=1"), query, null));
         assertEquals("/v1/context?x=1&my%20app=my%20app%2F%C3%A9&flag", server.next().target);
+        // An existing query is re-encoded as Apache parses it: '+' is a plus sign, not a blank.
+        assertEquals("http://h:1/p?a=b%2Bc&q=1", AndroidHTTPClient.requestUri("http://h:1/p?a=b+c",
+                java.util.Collections.singletonMap("q", "1")).toString());
     }
 
     @Test
@@ -403,6 +407,28 @@ public class AndroidHTTPClientTest {
     }
 
     @Test
+    public void notModifiedHasNoContentTypeOrContent() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 304 Not Modified\r\nContent-Type: application/json\r\n"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .get(server.url("/x"), null, null));
+        assertEquals(304, response.getStatusCode());
+        assertNull(response.getContentType());
+        assertNull(response.getContent());
+    }
+
+    // Apache reads a body that ends before its Content-Length as an I/O failure, and retries.
+    @Test
+    public void aTruncatedBodyIsAnIoFailure() throws Exception {
+        server.replies.add(new Reply("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n",
+                "abc".getBytes(StandardCharsets.UTF_8), 0, false));
+        server.replies.add(Reply.of(200, "OK", null, "0123456789"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .put(server.url("/x"), null, null, new byte[]{1}));
+        assertArrayEquals("0123456789".getBytes(StandardCharsets.UTF_8), response.getContent());
+        assertEquals(2, server.arrivals.size());
+    }
+
+    @Test
     public void noContentHasNoContentTypeOrContent() throws Exception {
         server.replies.add(Reply.raw("HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n"));
         final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
@@ -430,6 +456,89 @@ public class AndroidHTTPClientTest {
             assertTrue("retry " + (i + 1) + " waited " + gapMs + " ms, expected at least " + expected[i],
                     gapMs >= expected[i]);
         }
+    }
+
+    // The exact waits, from DefaultHTTPClientRetryStrategy's formula with its defaults (333 ms, 5
+    // retries) and with the values above.
+    @Test
+    public void theRetryDelaysAreDefaultHttpClientRetryStrategys() {
+        final long defaultUs = AndroidHTTPClient.retryIntervalUs(333, 5);
+        assertEquals(20500, defaultUs);
+        final long[] defaults = {25, 46, 87, 169, 333};
+        for (int i = 0; i < defaults.length; ++i) {
+            assertEquals(defaults[i], AndroidHTTPClient.retryDelayMs(i + 1, defaultUs));
+        }
+        final long us = AndroidHTTPClient.retryIntervalUs(85, 3);
+        assertEquals(20000, us);
+        assertEquals(25, AndroidHTTPClient.retryDelayMs(1, us));
+        assertEquals(45, AndroidHTTPClient.retryDelayMs(2, us));
+        assertEquals(85, AndroidHTTPClient.retryDelayMs(3, us));
+        assertEquals(0, AndroidHTTPClient.retryIntervalUs(4, 3));
+        assertEquals(5, AndroidHTTPClient.retryDelayMs(3, 0));
+    }
+
+    // Apache retries an I/O failure at once, even after a 503 retry waited.
+    @Test
+    public void anIoFailureIsRetriedWithoutWaiting() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        assertEquals(200, await(client(DefaultHTTPClientConfig.create().setRetryInterval(1000))
+                .put(server.url("/x"), null, null, new byte[]{1})).getStatusCode());
+        assertEquals(3, server.arrivals.size());
+        final long ioGapMs = TimeUnit.NANOSECONDS.toMillis(server.arrivals.get(2) - server.arrivals.get(1));
+        assertTrue("the I/O retry waited " + ioGapMs + " ms", ioGapMs < 50);
+    }
+
+    // A retried request starts its redirects over, as Apache runs a retry from the head of its
+    // exec chain: following the same redirect again is not a circle.
+    @Test
+    public void aRetryStartsTheRedirectsOver() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, "done"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create().setRetryInterval(5))
+                .get(server.url("/x"), null, null));
+        assertEquals(200, response.getStatusCode());
+        assertEquals("/x", server.next().target);
+        assertEquals("/a", server.next().target);
+        assertEquals("/a", server.next().target);
+        assertEquals("/a", server.next().target);
+    }
+
+    @Test
+    public void redirectsStopAfterFifty() throws Exception {
+        for (int i = 0; i <= AndroidHTTPClient.MAX_REDIRECTS; ++i) {
+            server.replies.add(Reply.raw("HTTP/1.1 307 Temporary Redirect\r\nLocation: /r" + i
+                    + "\r\nContent-Length: 0\r\n"));
+        }
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.net.ProtocolException);
+        assertEquals("Maximum redirects (50) exceeded", failure.getMessage());
+        assertEquals(AndroidHTTPClient.MAX_REDIRECTS + 1, server.arrivals.size());
+    }
+
+    @Test
+    public void fiftyRedirectsAreFollowed() throws Exception {
+        for (int i = 0; i < AndroidHTTPClient.MAX_REDIRECTS; ++i) {
+            server.replies.add(Reply.raw("HTTP/1.1 307 Temporary Redirect\r\nLocation: /r" + i
+                    + "\r\nContent-Length: 0\r\n"));
+        }
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        assertEquals(200, await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null))
+                .getStatusCode());
+    }
+
+    @Test
+    public void aRedirectLocationIsNormalizedWithALowerCaseHost() throws Exception {
+        assertEquals("http://h:1/x/z", AndroidHTTPClient.locationUri(URI.create("http://h:1/a/b"), "/x/./y/../z")
+                .toString());
+        assertEquals("http://example.com:8/p", AndroidHTTPClient.locationUri(URI.create("http://h:1/a"),
+                "http://EXAMPLE.com:8/p").toString());
+        assertEquals("http://h:1/a/c", AndroidHTTPClient.locationUri(URI.create("http://h:1/a/b"), "c").toString());
+        assertEquals("http://example.com/x/z", AndroidHTTPClient.locationUri(URI.create("http://h:1/a"),
+                "http://example.com/x/./y/../z").toString());
     }
 
     @Test
@@ -583,6 +692,181 @@ public class AndroidHTTPClientTest {
         }
     }
 
+    // A server that accepts TCP and never answers the TLS handshake: Apache bounds the handshake by
+    // the connect timeout and retries; so does this client.
+    @Test
+    public void aStalledTlsHandshakeTimesOutAndIsRetried() throws Exception {
+        final ServerSocket stalled = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        final List<Socket> accepted = Collections.synchronizedList(new ArrayList<Socket>());
+        final Thread acceptor = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stalled.isClosed()) {
+                    try {
+                        accepted.add(stalled.accept());
+                    } catch (IOException e) {
+                        return;
+                    }
+                }
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+        try {
+            final long start = System.nanoTime();
+            final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setConnectTimeout(300)
+                    .setMaxRetries(1)).get("https://127.0.0.1:" + stalled.getLocalPort() + "/x", null, null));
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(String.valueOf(failure), failure instanceof java.net.SocketTimeoutException);
+            assertTrue("took " + elapsedMs + " ms", elapsedMs < 5000);
+            assertEquals(2, accepted.size());
+        } finally {
+            stalled.close();
+            for (final Socket socket : accepted) {
+                socket.close();
+            }
+        }
+    }
+
+    // A non-routable address leaves the connection attempt unanswered; the connect timeout ends
+    // it. Where the network rejects the address at once instead, there is nothing to time, and
+    // the test only checks that the request fails.
+    @Test
+    public void theConnectTimeoutApplies() throws Exception {
+        final String url = "http://10.255.255.1:81/x";
+        final long start = System.nanoTime();
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setConnectTimeout(300)
+                .setMaxRetries(0)).get(url, null, null));
+        final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(String.valueOf(failure), failure instanceof IOException);
+        assertTrue("took " + elapsedMs + " ms", elapsedMs < 3000);
+    }
+
+    @Test
+    public void theConnectTimeoutIsPassedToTheConnection() throws Exception {
+        final java.net.HttpURLConnection[] opened = new java.net.HttpURLConnection[1];
+        final java.net.URLStreamHandler handler = new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(java.net.URL u) throws IOException {
+                opened[0] = (java.net.HttpURLConnection) new java.net.URL(u.toString()).openConnection();
+                return opened[0];
+            }
+        };
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        client = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setConnectTimeout(1234), handler);
+        await(client.get(server.url("/x"), null, null));
+        assertEquals(1234, opened[0].getConnectTimeout());
+        assertEquals(0, opened[0].getReadTimeout());
+    }
+
+    // The TLS socket factory comes from the configured provider, not the platform default.
+    @Test
+    public void theSecurityProvidersSocketFactoryIsUsed() throws Exception {
+        final String marker = "the configured provider's socket factory was used";
+        final Provider provider = new Provider("ABSmartlyTestTLS2", 1.0, "test TLS provider") {
+            {
+                putService(new Service(this, "SSLContext", "TLS", MarkerSslContextSpi.class.getName(), null, null) {
+                    @Override
+                    public Object newInstance(Object constructorParameter) {
+                        return new MarkerSslContextSpi(marker);
+                    }
+                });
+            }
+        };
+        final ServerSocket tls = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        try {
+            final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setSecurityProvider(provider)
+                    .setMaxRetries(0)).get("https://127.0.0.1:" + tls.getLocalPort() + "/x", null, null));
+            boolean found = false;
+            for (Throwable t = failure; t != null; t = t.getCause()) {
+                found |= t.getMessage() != null && t.getMessage().contains(marker);
+            }
+            assertTrue("the configured provider was not used: " + failure, found);
+        } finally {
+            tls.close();
+        }
+    }
+
+    public static final class MarkerSslContextSpi extends javax.net.ssl.SSLContextSpi {
+        private final String marker;
+
+        MarkerSslContextSpi(String marker) {
+            this.marker = marker;
+        }
+
+        @Override
+        protected void engineInit(javax.net.ssl.KeyManager[] km, javax.net.ssl.TrustManager[] tm,
+                java.security.SecureRandom sr) {
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSocketFactory engineGetSocketFactory() {
+            return new javax.net.ssl.SSLSocketFactory() {
+                @Override
+                public String[] getDefaultCipherSuites() {
+                    return new String[0];
+                }
+
+                @Override
+                public String[] getSupportedCipherSuites() {
+                    return new String[0];
+                }
+
+                @Override
+                public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+                    throw new IOException(marker);
+                }
+
+                @Override
+                public Socket createSocket(String host, int port) throws IOException {
+                    throw new IOException(marker);
+                }
+
+                @Override
+                public Socket createSocket(String host, int port, InetAddress localHost, int localPort)
+                        throws IOException {
+                    throw new IOException(marker);
+                }
+
+                @Override
+                public Socket createSocket(InetAddress host, int port) throws IOException {
+                    throw new IOException(marker);
+                }
+
+                @Override
+                public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
+                        throws IOException {
+                    throw new IOException(marker);
+                }
+            };
+        }
+
+        @Override
+        protected javax.net.ssl.SSLServerSocketFactory engineGetServerSocketFactory() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLEngine engineCreateSSLEngine() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLEngine engineCreateSSLEngine(String host, int port) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSessionContext engineGetServerSessionContext() {
+            return null;
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSessionContext engineGetClientSessionContext() {
+            return null;
+        }
+    }
+
     @Test
     public void aNegativeTimeoutIsRejected() {
         try {
@@ -642,6 +926,35 @@ public class AndroidHTTPClientTest {
         client.close();
         final Throwable failure = failure(future);
         assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertEquals(1, server.arrivals.size());
+    }
+
+    @Test
+    public void closeCancelsARequestStillInProgressAfterTheGracePeriod() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, "late").delayed(5000));
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(0));
+        http.closeGraceMs = 200;
+        final CompletableFuture<HTTPClient.Response> future = http.get(server.url("/x"), null, null);
+        server.next();
+        final long start = System.nanoTime();
+        http.close();
+        final Throwable failure = failure(future);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3000);
+    }
+
+    @Test
+    public void aRetryWaitingWhenCloseIsCalledIsNotSent() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(1).setRetryInterval(600));
+        final CompletableFuture<HTTPClient.Response> future = http.get(server.url("/x"), null, null);
+        server.next();
+        Thread.sleep(150);
+        http.close();
+        final Throwable failure = failure(future);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        Thread.sleep(300);
         assertEquals(1, server.arrivals.size());
     }
 

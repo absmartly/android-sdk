@@ -40,9 +40,9 @@ configurations.all {
 
 #### HTTP Client
 
-The SDK sends its requests with `AndroidHTTPClient`, which runs on the platform's `HttpURLConnection`. Apache HttpClient, which the Java SDK's `DefaultHTTPClient` uses, is not a dependency of the Android SDK. `AndroidHTTPClient` sends the same requests and handles responses, errors and retries the same way as `DefaultHTTPClient`, and takes the same `DefaultHTTPClientConfig`.
+The SDK sends its requests with `AndroidHTTPClient`, which runs on the platform's `HttpURLConnection`. Apache HttpClient, which the Java SDK's `DefaultHTTPClient` uses, is not a dependency of the Android SDK. `AndroidHTTPClient` takes the same `DefaultHTTPClientConfig` as `DefaultHTTPClient` and sends the same requests, with the same retries, redirects and timeouts and the same response mapping; its Javadoc lists the transport-level differences.
 
-With the Java SDK directly, pass an `AndroidHTTPClient`, or your own `HTTPClient` implementation, to `Client.create(clientConfig, httpClient)`. Do not call `Client.create(clientConfig)` or `ABSmartly.builder()`: they create a `DefaultHTTPClient`, which fails with `NoClassDefFoundError` because Apache HttpClient is not on the classpath.
+With the Java SDK directly, pass an `AndroidHTTPClient`, or your own `HTTPClient` implementation, to `Client.create(clientConfig, httpClient)`. Do not call `Client.create(clientConfig)` or `ABSmartly.builder()`: they create a `DefaultHTTPClient`, which fails with `NoClassDefFoundError` because Apache HttpClient is not on the classpath. For the same reason, a ProGuard rule that keeps all of `com.absmartly.**` makes R8 report the missing Apache classes; keep `com.absmartly.android.**` and `com.absmartly.sdk.json.**` instead.
 
 #### ProGuard / R8 Rules
 
