@@ -81,6 +81,13 @@ import javax.net.ssl.SSLSocketFactory;
  *   <li>A response whose Content-Type names an unsupported charset fails at once with that
  *   exception. Apache sends the request again up to the retry limit and then never completes
  *   it.</li>
+ *   <li>The platform consults the app-wide {@link java.net.CookieHandler} and
+ *   {@link java.net.Authenticator}, which no connection can opt out of. With a CookieHandler
+ *   installed, cookies a server sets are stored there and sent with later requests to that host;
+ *   Apache keeps no cookies. With an Authenticator installed, a 401 or 407 asking for credentials
+ *   gets the Authenticator's answer and is sent again, about 20 times at most, after which the
+ *   JDK returns the last response and Android fails the request; Apache returns the first
+ *   response.</li>
  * </ul>
  *
  * <p>Use it wherever core-api would create a {@code DefaultHTTPClient}, for example
@@ -816,7 +823,9 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // A response that is not valid HTTP, which is not retried.
+    // A response that is not valid HTTP, which is not retried. On Android it also carries the
+    // platform's other response protocol failures, such as too many authentication follow-ups,
+    // which Apache would not retry either.
     private static final class MalformedResponseException extends ProtocolException {
         MalformedResponseException(String message, Throwable cause) {
             super(message);

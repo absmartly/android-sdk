@@ -129,6 +129,10 @@ public class AndroidStackHTTPClientTest {
             org.junit.Assert.fail("expected the response to be rejected");
         } catch (java.util.concurrent.ExecutionException e) {
             org.junit.Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof java.net.ProtocolException);
+            org.junit.Assert.assertTrue(e.getCause().getMessage(),
+                    e.getCause().getMessage().startsWith("Unexpected status line"));
+            org.junit.Assert.assertTrue(String.valueOf(e.getCause().getCause()),
+                    e.getCause().getCause() instanceof java.net.ProtocolException);
         }
         assertEquals(1, server.arrivals.size());
     }
