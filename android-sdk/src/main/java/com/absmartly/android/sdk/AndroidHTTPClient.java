@@ -45,7 +45,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.HandshakeCompletedEvent;
+import javax.net.ssl.HandshakeCompletedListener;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
@@ -64,7 +67,9 @@ import javax.net.ssl.SSLSocketFactory;
  *   which means the same), so that Android's connection does not ask for gzip. A caller's
  *   Accept-Encoding header is sent instead.</li>
  *   <li>User-Agent, Accept and connection management headers are the platform's, and the
- *   platform encodes header values and paths.</li>
+ *   platform encodes header values and paths: non-ASCII bytes go out as UTF-8, where Apache sends
+ *   ISO-8859-1. Of two Content-Type headers a caller passes, the platform sends the last; Apache
+ *   the first.</li>
  *   <li>The platform applies the app's cleartext policy to {@code http://} URLs on Android 9
  *   (API 28) and later; Apache does not consult it.</li>
  *   <li>When a connection drops after a GET was sent and before its response arrives, the
@@ -202,6 +207,7 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final Map<String, Semaphore> routeConnections = new HashMap<>();
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
+    private final Object closeMonitor = new Object();
 
     private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler) {
         this.handler = handler;
@@ -487,10 +493,19 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // A retry wait that close() ends at once, as Apache's close cancels a scheduled retry.
     private void sleep(long delayMs) throws InterruptedException {
-        checkOpen();
-        if (delayMs > 0) {
-            Thread.sleep(delayMs);
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+        synchronized (closeMonitor) {
+            while (true) {
+                checkOpen();
+                final long remainingNs = deadline - System.nanoTime();
+                if (remainingNs <= 0) {
+                    return;
+                }
+                // Rounded up: wait(0) would wait forever, and a shorter wait would retry early.
+                closeMonitor.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
+            }
         }
     }
 
@@ -572,16 +587,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(request.body.content.length);
             }
-            HandshakeTimeoutSocketFactory.LAYERED.remove();
-            try {
-                connection.connect();
-            } finally {
-                final Socket layered = HandshakeTimeoutSocketFactory.LAYERED.get();
-                HandshakeTimeoutSocketFactory.LAYERED.remove();
-                if (layered != null && !layered.isClosed()) {
-                    layered.setSoTimeout(0);
-                }
-            }
+            connection.connect();
             if (request.body != null) {
                 final OutputStream out = connection.getOutputStream();
                 try {
@@ -670,7 +676,10 @@ public final class AndroidHTTPClient implements HTTPClient {
      */
     @Override
     public void close() {
-        closed = true;
+        synchronized (closeMonitor) {
+            closed = true;
+            closeMonitor.notifyAll();
+        }
         executor.shutdown();
         try {
             if (!executor.awaitTermination(closeGraceMs, TimeUnit.MILLISECONDS)) {
@@ -697,14 +706,12 @@ public final class AndroidHTTPClient implements HTTPClient {
     // Bounds the TLS handshake by the connect timeout, as Apache's SSLIOSession does, without
     // changing how the platform sets up and verifies TLS. The platform connects a plain socket and
     // layers TLS over it through createSocket(socket, host, port, autoClose); the TLS socket gets
-    // the connect timeout as its read timeout, and exchange() clears it once the connection is up
-    // (Apache sets no response timeout). The handshake itself stays with the platform, which
+    // the connect timeout as its read timeout until its handshake completes, then none (Apache sets
+    // no response timeout). That also holds for a connection the JDK opens inside
+    // getResponseCode() to resend a GET. The handshake itself stays with the platform, which
     // configures the socket and checks the host name first. Unconnected sockets are not supported,
     // so the JDK also takes the layered path.
     static final class HandshakeTimeoutSocketFactory extends SSLSocketFactory {
-        // The TLS socket the current thread's connection layered, for exchange() to clear.
-        static final ThreadLocal<Socket> LAYERED = new ThreadLocal<>();
-
         private final SSLSocketFactory delegate;
         private final int handshakeTimeoutMs;
 
@@ -713,9 +720,20 @@ public final class AndroidHTTPClient implements HTTPClient {
             this.handshakeTimeoutMs = handshakeTimeoutMs;
         }
 
-        private Socket bound(Socket socket) throws IOException {
+        private Socket bound(final Socket socket) throws IOException {
             socket.setSoTimeout(handshakeTimeoutMs);
-            LAYERED.set(socket);
+            if (socket instanceof SSLSocket) {
+                ((SSLSocket) socket).addHandshakeCompletedListener(new HandshakeCompletedListener() {
+                    @Override
+                    public void handshakeCompleted(HandshakeCompletedEvent event) {
+                        try {
+                            socket.setSoTimeout(0);
+                        } catch (IOException ignored) {
+                            // The socket is closed; the exchange fails on its own.
+                        }
+                    }
+                });
+            }
             return socket;
         }
 

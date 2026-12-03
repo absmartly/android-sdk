@@ -118,4 +118,49 @@ public class AndroidStackHTTPClientTest {
         assertNull(response.getContentType());
         assertNull(response.getContent());
     }
+
+    // A server that accepts TCP and never answers the TLS handshake: the connect timeout ends each
+    // attempt and the request is retried, as with Apache.
+    @Test
+    public void aStalledTlsHandshakeTimesOutAndIsRetried() throws Exception {
+        final java.net.ServerSocket stalled = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+        final java.util.List<java.net.Socket> accepted =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<java.net.Socket>());
+        final Thread acceptor = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stalled.isClosed()) {
+                    try {
+                        accepted.add(stalled.accept());
+                    } catch (IOException e) {
+                        return;
+                    }
+                }
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+        final URLStreamHandler handler = (URLStreamHandler) Class.forName("com.android.okhttp.HttpsHandler")
+                .getDeclaredConstructor().newInstance();
+        final AndroidHTTPClient https = AndroidHTTPClient.create(DefaultHTTPClientConfig.create()
+                .setConnectTimeout(300).setMaxRetries(1), handler);
+        try {
+            final long start = System.nanoTime();
+            try {
+                https.get("https://127.0.0.1:" + stalled.getLocalPort() + "/x", null, null).get(20, TimeUnit.SECONDS);
+                org.junit.Assert.fail("expected the handshake to time out");
+            } catch (java.util.concurrent.ExecutionException e) {
+                org.junit.Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof IOException);
+            }
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            org.junit.Assert.assertTrue("took " + elapsedMs + " ms", elapsedMs < 5000);
+            assertEquals(2, accepted.size());
+        } finally {
+            https.close();
+            stalled.close();
+            for (final java.net.Socket socket : accepted) {
+                socket.close();
+            }
+        }
+    }
 }

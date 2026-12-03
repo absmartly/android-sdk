@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -184,7 +185,7 @@ public class AndroidHTTPClientTest {
             }
         }
 
-        private static String readLine(InputStream in) throws IOException {
+        static String readLine(InputStream in) throws IOException {
             final ByteArrayOutputStream line = new ByteArrayOutputStream();
             int b;
             while ((b = in.read()) != -1) {
@@ -490,6 +491,19 @@ public class AndroidHTTPClientTest {
         assertTrue("the I/O retry waited " + ioGapMs + " ms", ioGapMs < 50);
     }
 
+    // An I/O retry starts the redirects over too.
+    @Test
+    public void anIoRetryStartsTheRedirectsOver() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 307 Temporary Redirect\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.drop());
+        server.replies.add(Reply.raw("HTTP/1.1 307 Temporary Redirect\r\nLocation: /a\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, "done"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .put(server.url("/x"), null, null, new byte[]{1}));
+        assertEquals(200, response.getStatusCode());
+        assertEquals(4, server.arrivals.size());
+    }
+
     // A retried request starts its redirects over, as Apache runs a retry from the head of its
     // exec chain: following the same redirect again is not a circle.
     @Test
@@ -728,6 +742,185 @@ public class AndroidHTTPClientTest {
         }
     }
 
+    // The handshake timeout ends with the handshake: a TLS response slower than the connect
+    // timeout still arrives, as Apache sets no response timeout.
+    @Test
+    public void aSlowTlsResponseIsNotCutByTheHandshakeTimeout() throws Exception {
+        final ServerSocket tls = tlsServer();
+        final AtomicInteger connections = new AtomicInteger();
+        serveTls(tls, connections, 0, 900);
+        try {
+            final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create()
+                    .setConnectTimeout(300).setMaxRetries(0).setSecurityProvider(trustingProvider()))
+                    .get("https://127.0.0.1:" + tls.getLocalPort() + "/x", null, null));
+            assertEquals(200, response.getStatusCode());
+            assertArrayEquals("ok".getBytes(StandardCharsets.UTF_8), response.getContent());
+        } finally {
+            tls.close();
+        }
+    }
+
+    // On the JDK, a GET whose kept-alive connection drops is sent again on a new connection inside
+    // getResponseCode(). That connection's handshake is bounded too, and its slow response arrives.
+    @Test
+    public void aResentGetOnANewTlsConnectionIsNotCutByTheHandshakeTimeout() throws Exception {
+        final ServerSocket tls = tlsServer();
+        final AtomicInteger connections = new AtomicInteger();
+        // The first connection answers one request keep-alive, then drops the second; the second
+        // connection answers after 900 ms.
+        serveTls(tls, connections, 1, 900);
+        try {
+            final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create()
+                    .setConnectTimeout(300).setMaxRetries(0).setSecurityProvider(trustingProvider()));
+            final String url = "https://127.0.0.1:" + tls.getLocalPort() + "/x";
+            assertEquals(200, await(http.get(url, null, null)).getStatusCode());
+            assertEquals(200, await(http.get(url, null, null)).getStatusCode());
+            assertEquals(2, connections.get());
+        } finally {
+            tls.close();
+        }
+    }
+
+    private static char[] testPassword() {
+        return "changeit".toCharArray();
+    }
+
+    private static java.security.KeyStore testKeyStore() throws Exception {
+        final java.security.KeyStore keys = java.security.KeyStore.getInstance("PKCS12");
+        try (InputStream in = AndroidHTTPClientTest.class.getClassLoader().getResourceAsStream("tls/localhost.p12")) {
+            keys.load(in, testPassword());
+        }
+        return keys;
+    }
+
+    private static ServerSocket tlsServer() throws Exception {
+        final javax.net.ssl.KeyManagerFactory keyManagers = javax.net.ssl.KeyManagerFactory.getInstance(
+                javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+        keyManagers.init(testKeyStore(), testPassword());
+        final javax.net.ssl.SSLContext serverTls = javax.net.ssl.SSLContext.getInstance("TLS");
+        serverTls.init(keyManagers.getKeyManagers(), null, null);
+        return serverTls.getServerSocketFactory().createServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    }
+
+    // Serves "ok" keep-alive. The first connection drops its request number dropAfter + 1 unanswered
+    // (0: never); later connections answer after delayMs (the first connection too, when dropAfter
+    // is 0).
+    private static void serveTls(final ServerSocket tls, final AtomicInteger connections, final int dropAfter,
+            final long delayMs) {
+        final Thread acceptor = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!tls.isClosed()) {
+                    final Socket socket;
+                    try {
+                        socket = tls.accept();
+                    } catch (IOException e) {
+                        return;
+                    }
+                    final int number = connections.incrementAndGet();
+                    final Thread handler = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try (Socket client = socket) {
+                                final InputStream in = client.getInputStream();
+                                int requests = 0;
+                                while (true) {
+                                    String line = Server.readLine(in);
+                                    if (line == null) {
+                                        return;
+                                    }
+                                    while ((line = Server.readLine(in)) != null && !line.isEmpty()) {
+                                    }
+                                    requests++;
+                                    if (number == 1 && dropAfter > 0 && requests == dropAfter + 1) {
+                                        return;
+                                    }
+                                    if (number > 1 || dropAfter == 0) {
+                                        Thread.sleep(delayMs);
+                                    }
+                                    client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                                            .getBytes(StandardCharsets.ISO_8859_1));
+                                    client.getOutputStream().flush();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    });
+                    handler.setDaemon(true);
+                    handler.start();
+                }
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+    }
+
+    // A provider whose TLS context trusts the test certificate.
+    private static Provider trustingProvider() throws Exception {
+        final javax.net.ssl.TrustManagerFactory trustManagers = javax.net.ssl.TrustManagerFactory.getInstance(
+                javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        trustManagers.init(testKeyStore());
+        return new Provider("ABSmartlyTestTrust", 1.0, "trusts the test certificate") {
+            {
+                putService(new Service(this, "SSLContext", "TLS", TrustingSslContextSpi.class.getName(), null, null) {
+                    @Override
+                    public Object newInstance(Object constructorParameter) {
+                        return new TrustingSslContextSpi(trustManagers.getTrustManagers());
+                    }
+                });
+            }
+        };
+    }
+
+    /** The platform's TLS context with the given trust managers. */
+    public static final class TrustingSslContextSpi extends javax.net.ssl.SSLContextSpi {
+        private final javax.net.ssl.SSLContext delegate;
+
+        TrustingSslContextSpi(javax.net.ssl.TrustManager[] trustManagers) {
+            try {
+                delegate = javax.net.ssl.SSLContext.getInstance("TLS");
+                delegate.init(null, trustManagers, null);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        protected void engineInit(javax.net.ssl.KeyManager[] km, javax.net.ssl.TrustManager[] tm,
+                java.security.SecureRandom sr) {
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSocketFactory engineGetSocketFactory() {
+            return delegate.getSocketFactory();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLServerSocketFactory engineGetServerSocketFactory() {
+            return delegate.getServerSocketFactory();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLEngine engineCreateSSLEngine() {
+            return delegate.createSSLEngine();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLEngine engineCreateSSLEngine(String host, int port) {
+            return delegate.createSSLEngine(host, port);
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSessionContext engineGetServerSessionContext() {
+            return delegate.getServerSessionContext();
+        }
+
+        @Override
+        protected javax.net.ssl.SSLSessionContext engineGetClientSessionContext() {
+            return delegate.getClientSessionContext();
+        }
+    }
+
     // A non-routable address leaves the connection attempt unanswered; the connect timeout ends
     // it. Where the network rejects the address at once instead, there is nothing to time, and
     // the test only checks that the request fails.
@@ -943,17 +1136,22 @@ public class AndroidHTTPClientTest {
         assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3000);
     }
 
+    // As Apache's close cancels a scheduled retry, close() ends a retry wait at once instead of
+    // waiting out the grace period for it.
     @Test
     public void aRetryWaitingWhenCloseIsCalledIsNotSent() throws Exception {
         server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
         server.replies.add(Reply.of(200, "OK", null, ""));
-        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(1).setRetryInterval(600));
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(1).setRetryInterval(5000));
         final CompletableFuture<HTTPClient.Response> future = http.get(server.url("/x"), null, null);
         server.next();
         Thread.sleep(150);
+        final long start = System.nanoTime();
         http.close();
+        final long closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         final Throwable failure = failure(future);
         assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertTrue("close() took " + closeMs + " ms", closeMs < 1000);
         Thread.sleep(300);
         assertEquals(1, server.arrivals.size());
     }
