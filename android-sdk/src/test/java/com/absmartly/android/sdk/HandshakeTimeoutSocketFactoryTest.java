@@ -29,10 +29,14 @@ import static org.junit.Assert.assertTrue;
  */
 public class HandshakeTimeoutSocketFactoryTest {
 
-    /** An SSLSocket that records its read timeout and notifies listeners from a late thread. */
+    /**
+     * An SSLSocket that records its read timeout and notifies listeners from a late thread, once the
+     * test releases them.
+     */
     static final class LateListenerSocket extends SSLSocket {
         final List<HandshakeCompletedListener> listeners = new ArrayList<>();
         final List<Integer> timeouts = new ArrayList<>();
+        final CountDownLatch release = new CountDownLatch(1);
         final CountDownLatch notified = new CountDownLatch(1);
         int soTimeout;
 
@@ -63,7 +67,7 @@ public class HandshakeTimeoutSocketFactoryTest {
                 @Override
                 public void run() {
                     try {
-                        Thread.sleep(300);
+                        release.await(10, TimeUnit.SECONDS);
                     } catch (InterruptedException ignored) {
                     }
                     for (final HandshakeCompletedListener listener : listeners) {
@@ -224,7 +228,7 @@ public class HandshakeTimeoutSocketFactoryTest {
                         final SSLSocket socket = (SSLSocket) getSSLSocketFactory()
                                 .createSocket(new Socket(), url.getHost(), 443, true);
                         socket.startHandshake();
-                        // The listener has not run yet (it waits 300 ms on another thread).
+                        // The listener has not run yet (it waits for the test on another thread).
                         assertEquals(700, socket.getSoTimeout());
                         connected = true;
                     }
@@ -269,6 +273,7 @@ public class HandshakeTimeoutSocketFactoryTest {
             assertEquals(204, client.get("https://example.com/x", null, null).get(10, TimeUnit.SECONDS)
                     .getStatusCode());
         } finally {
+            delegate.socket.release.countDown();
             client.close();
         }
         assertTrue(delegate.socket.notified.await(5, TimeUnit.SECONDS));

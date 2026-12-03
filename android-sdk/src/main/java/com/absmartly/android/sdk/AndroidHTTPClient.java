@@ -497,8 +497,23 @@ public final class AndroidHTTPClient implements HTTPClient {
         try {
             URI uri = new URI(location).normalize();
             if (uri.getHost() != null) {
-                uri = new URI(uri.getScheme(), uri.getRawUserInfo(), uri.getHost().toLowerCase(Locale.ROOT),
-                        uri.getPort(), uri.getPath(), uri.getQuery(), uri.getFragment());
+                // From the raw components, so that percent-encoded characters stay encoded.
+                final StringBuilder lowered = new StringBuilder(uri.getScheme()).append("://");
+                if (uri.getRawUserInfo() != null) {
+                    lowered.append(uri.getRawUserInfo()).append('@');
+                }
+                lowered.append(uri.getHost().toLowerCase(Locale.ROOT));
+                if (uri.getPort() != -1) {
+                    lowered.append(':').append(uri.getPort());
+                }
+                lowered.append(uri.getRawPath());
+                if (uri.getRawQuery() != null) {
+                    lowered.append('?').append(uri.getRawQuery());
+                }
+                if (uri.getRawFragment() != null) {
+                    lowered.append('#').append(uri.getRawFragment());
+                }
+                uri = new URI(lowered.toString());
             }
             if (!uri.isAbsolute()) {
                 uri = requestUri.resolve(uri).normalize();
@@ -551,7 +566,10 @@ public final class AndroidHTTPClient implements HTTPClient {
     private synchronized Semaphore routeConnections(URI uri) {
         final String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
         final int port = uri.getPort() != -1 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
-        final String key = scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + ":" + port;
+        // A host the URI parser does not accept, such as one with an underscore, is left to the
+        // platform's name lookup, which fails it as Apache's does.
+        final String host = uri.getHost() != null ? uri.getHost() : String.valueOf(uri.getRawAuthority());
+        final String key = scheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
         Semaphore semaphore = routeConnections.get(key);
         if (semaphore == null) {
             semaphore = new Semaphore(MAX_CONNECTIONS_PER_ROUTE, true);

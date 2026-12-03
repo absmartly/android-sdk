@@ -555,6 +555,29 @@ public class AndroidHTTPClientTest {
                 "http://example.com/x/./y/../z").toString());
     }
 
+    // Lower-casing the host keeps the Location's percent-encoding, as Apache does.
+    @Test
+    public void anAbsoluteRedirectKeepsItsPercentEncoding() throws Exception {
+        assertEquals("http://example.com:8/p%2Fq?x=a%26b&y=%3D#f%20g", AndroidHTTPClient.locationUri(
+                URI.create("http://h:1/a"), "http://EXAMPLE.com:8/p%2Fq?x=a%26b&y=%3D#f%20g").toString());
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://LOCALHOST:" + server.socket.getLocalPort()
+                + "/p%2Fq?x=a%26b\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null));
+        server.next();
+        assertEquals("/p%2Fq?x=a%26b", server.next().target);
+    }
+
+    // A host the URI parser does not accept (an underscore) fails the name lookup, as with Apache,
+    // rather than inside the client.
+    @Test
+    public void aHostTheUriParserRejectsFailsTheLookup() throws Exception {
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setMaxRetries(0))
+                .get("http://api_server.invalid:" + server.socket.getLocalPort() + "/x", null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.net.UnknownHostException);
+        assertTrue(server.arrivals.isEmpty());
+    }
+
     @Test
     public void the503AfterTheLastRetryIsReturned() throws Exception {
         for (int i = 0; i < 3; ++i) {
@@ -817,7 +840,7 @@ public class AndroidHTTPClientTest {
     public void aSlowTlsResponseIsNotCutByTheHandshakeTimeout() throws Exception {
         final ServerSocket tls = tlsServer();
         final AtomicInteger connections = new AtomicInteger();
-        serveTls(tls, connections, 0, 900);
+        serveTls(tls, connections, new AtomicInteger(), 0, 900);
         try {
             final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create()
                     .setConnectTimeout(300).setMaxRetries(0).setSecurityProvider(trustingProvider()))
@@ -840,13 +863,17 @@ public class AndroidHTTPClientTest {
         final AtomicInteger connections = new AtomicInteger();
         // The first connection answers one request keep-alive, then drops the second; the second
         // connection answers after 900 ms.
-        serveTls(tls, connections, 1, 900);
+        final AtomicInteger dropped = new AtomicInteger();
+        serveTls(tls, connections, dropped, 1, 900);
         try {
             final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create()
                     .setConnectTimeout(300).setMaxRetries(0).setSecurityProvider(trustingProvider()));
             final String url = "https://127.0.0.1:" + tls.getLocalPort() + "/x";
             assertEquals(200, await(http.get(url, null, null)).getStatusCode());
             assertEquals(200, await(http.get(url, null, null)).getStatusCode());
+            // The second GET went out on the kept-alive first connection, which dropped it, and was
+            // resent on a second one.
+            assertEquals(1, dropped.get());
             assertEquals(2, connections.get());
         } finally {
             tls.close();
@@ -875,10 +902,10 @@ public class AndroidHTTPClientTest {
     }
 
     // Serves "ok" keep-alive. The first connection drops its request number dropAfter + 1 unanswered
-    // (0: never); later connections answer after delayMs (the first connection too, when dropAfter
-    // is 0).
-    private static void serveTls(final ServerSocket tls, final AtomicInteger connections, final int dropAfter,
-            final long delayMs) {
+    // (0: never) and counts it in dropped; later connections answer after delayMs (the first
+    // connection too, when dropAfter is 0).
+    private static void serveTls(final ServerSocket tls, final AtomicInteger connections,
+            final AtomicInteger dropped, final int dropAfter, final long delayMs) {
         final Thread acceptor = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -905,6 +932,7 @@ public class AndroidHTTPClientTest {
                                     }
                                     requests++;
                                     if (number == 1 && dropAfter > 0 && requests == dropAfter + 1) {
+                                        dropped.incrementAndGet();
                                         return;
                                     }
                                     if (number > 1 || dropAfter == 0) {
