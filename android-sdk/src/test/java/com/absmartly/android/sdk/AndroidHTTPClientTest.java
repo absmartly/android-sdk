@@ -598,6 +598,75 @@ public class AndroidHTTPClientTest {
         assertEquals(3, server.arrivals.size());
     }
 
+    // Apache fails a response it cannot parse (a ParseException) without retrying it, so a PUT that
+    // reached a server is not sent again.
+    @Test
+    public void aResponseThatIsNotHttpIsNotRetried() throws Exception {
+        final byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        client(DefaultHTTPClientConfig.create().setMaxRetries(3));
+        for (final String head : new String[] {"NOT HTTP AT ALL\r\n", "HTTP/1.1 abc OK\r\n"}) {
+            server.arrivals.clear();
+            server.replies.add(Reply.raw(head));
+            server.replies.add(Reply.of(200, "OK", null, ""));
+            final Throwable failure = failure(client.put(server.url("/x"), null, null, body));
+            assertTrue(head + ": " + failure, failure instanceof java.net.ProtocolException);
+            assertEquals(head, 1, server.arrivals.size());
+            server.replies.clear();
+        }
+    }
+
+    // Apache never answers from a cache, also when the app installed a ResponseCache.
+    @Test
+    public void anAppResponseCacheIsNotUsed() throws Exception {
+        final AtomicInteger lookups = new AtomicInteger();
+        final java.net.ResponseCache previous = java.net.ResponseCache.getDefault();
+        java.net.ResponseCache.setDefault(new java.net.ResponseCache() {
+            @Override
+            public java.net.CacheResponse get(URI uri, String method, Map<String, List<String>> headers) {
+                lookups.incrementAndGet();
+                return new java.net.CacheResponse() {
+                    @Override
+                    public Map<String, List<String>> getHeaders() {
+                        final Map<String, List<String>> cached = new LinkedHashMap<>();
+                        cached.put(null, Collections.singletonList("HTTP/1.1 200 OK"));
+                        cached.put("Content-Length", Collections.singletonList("6"));
+                        return cached;
+                    }
+
+                    @Override
+                    public InputStream getBody() {
+                        return new java.io.ByteArrayInputStream("cached".getBytes(StandardCharsets.UTF_8));
+                    }
+                };
+            }
+
+            @Override
+            public java.net.CacheRequest put(URI uri, java.net.URLConnection connection) {
+                lookups.incrementAndGet();
+                return null;
+            }
+        });
+        try {
+            server.replies.add(Reply.of(200, "OK", "application/json", "{}"));
+            final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                    .get(server.url("/v1/context"), contextQuery(), sdkHeaders()));
+            assertArrayEquals("{}".getBytes(StandardCharsets.UTF_8), response.getContent());
+            assertEquals(1, server.arrivals.size());
+            assertEquals(0, lookups.get());
+        } finally {
+            java.net.ResponseCache.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void aCallerAcceptEncodingIsSentInsteadOfIdentity() throws Exception {
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final Map<String, String> headers = sdkHeaders();
+        headers.put("Accept-Encoding", "br");
+        await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, headers));
+        assertEquals("br", server.next().header("Accept-Encoding"));
+    }
+
     @Test
     public void zeroMaxRetriesSendsOnce() throws Exception {
         server.replies.add(Reply.of(503, "Service Unavailable", null, ""));

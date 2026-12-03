@@ -119,6 +119,20 @@ public class AndroidStackHTTPClientTest {
         assertNull(response.getContent());
     }
 
+    // Android's connection rejects a status line it cannot parse; that is not retried, as in Apache.
+    @Test
+    public void aResponseThatIsNotHttpIsNotRetried() throws Exception {
+        server.replies.add(AndroidHTTPClientTest.Reply.raw("NOT HTTP AT ALL\r\n"));
+        server.replies.add(AndroidHTTPClientTest.Reply.of(200, "OK", null, ""));
+        try {
+            await(client.put(server.url("/x"), null, null, "{}".getBytes(StandardCharsets.UTF_8)));
+            org.junit.Assert.fail("expected the response to be rejected");
+        } catch (java.util.concurrent.ExecutionException e) {
+            org.junit.Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof java.net.ProtocolException);
+        }
+        assertEquals(1, server.arrivals.size());
+    }
+
     // A server that accepts TCP and never answers the TLS handshake: the connect timeout ends each
     // attempt and the request is retried, as with Apache.
     @Test

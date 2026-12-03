@@ -14,6 +14,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ProtocolException;
+import java.net.ResponseCache;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -404,8 +405,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     // other than GET/HEAD) turn it into a new GET without the original headers or body.
     //
     // Retries: an I/O failure, or a 502 or 503 response, is retried while the execution count,
-    // shared by all attempts and redirects of the request, is at most maxRetries. A response retry
-    // waits 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure is
+    // shared by all attempts and redirects of the request, is at most maxRetries. A response that
+    // is not valid HTTP fails at once, as Apache's ParseException does. A response retry waits
+    // 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure is
     // retried at once. Apache runs a retry from the start of the chain, so the redirect count and
     // the visited locations start over with the retried request.
     private Response followRedirects(Request original) throws Exception {
@@ -418,6 +420,9 @@ public final class AndroidHTTPClient implements HTTPClient {
             final Exchange exchange;
             try {
                 exchange = executeOnce(current);
+            } catch (MalformedResponseException e) {
+                // Apache does not retry a response it cannot parse (a ParseException).
+                throw e;
             } catch (IOException e) {
                 if (closed || execCount > maxRetries) {
                     throw e;
@@ -566,9 +571,10 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
             connection.setRequestMethod(request.method);
             connection.setInstanceFollowRedirects(false);
-            // With caching off the JDK adds Cache-Control and Pragma headers Apache does not send;
-            // no response cache is installed, so nothing is cached either way.
-            connection.setUseCaches(true);
+            // Apache never answers from a cache. Caching is turned off only when the app installed a
+            // ResponseCache, because with caching off the JDK adds Cache-Control and Pragma headers
+            // Apache does not send.
+            connection.setUseCaches(ResponseCache.getDefault() == null);
             connection.setConnectTimeout(connectTimeoutMs);
             // Apache sets no response timeout here.
             connection.setReadTimeout(0);
@@ -617,9 +623,15 @@ public final class AndroidHTTPClient implements HTTPClient {
                 }
             }
 
-            final int code = connection.getResponseCode();
+            final int code;
+            try {
+                code = connection.getResponseCode();
+            } catch (ProtocolException e) {
+                // Android's connection rejects a status line it cannot parse.
+                throw new MalformedResponseException(e.getMessage(), e);
+            }
             if (code == -1) {
-                throw new ProtocolException("Invalid HTTP response");
+                throw new MalformedResponseException("Invalid HTTP response", null);
             }
             final String location = connection.getHeaderField("Location");
             // Apache gives a 204 or 304 response no entity: no content type and no content.
@@ -801,6 +813,16 @@ public final class AndroidHTTPClient implements HTTPClient {
         public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
                 throws IOException {
             return bound(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
+    // A response that is not valid HTTP, which is not retried.
+    private static final class MalformedResponseException extends ProtocolException {
+        MalformedResponseException(String message, Throwable cause) {
+            super(message);
+            if (cause != null) {
+                initCause(cause);
+            }
         }
     }
 
