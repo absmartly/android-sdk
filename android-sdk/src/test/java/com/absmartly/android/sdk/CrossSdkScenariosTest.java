@@ -115,10 +115,9 @@ public class CrossSdkScenariosTest {
     private final List<JsonNode> expectedExposures = new ArrayList<>();
     private int exposuresExpectedAtLastPublish;
     private final BlockingQueue<LoggedEvent> loggedEvents = new LinkedBlockingQueue<>();
-    // The events each step logged, by step index, for sameShapeAs.
-    private final List<List<LoggedEvent>> stepEvents = new ArrayList<>();
-    // The publish request bodies each step sent, by step index, for sameShapeAs.
-    private final List<List<JsonNode>> stepPublishBodies = new ArrayList<>();
+    // What each step logged and, for an explicit publish, the one request it sent: sameShapeAs
+    // compares a later step's event or request body with these.
+    private final List<StepRecord> steps = new ArrayList<>();
     private volatile ContextData readyData;
     private volatile ContextData refreshData;
 
@@ -173,11 +172,8 @@ public class CrossSdkScenariosTest {
         final JsonNode expect = step.get("expect");
         final String where = name + " step " + index + " (" + action + ")";
         loggedEvents.clear();
-        while (stepEvents.size() <= index) {
-            stepEvents.add(Collections.<LoggedEvent>emptyList());
-        }
-        while (stepPublishBodies.size() <= index) {
-            stepPublishBodies.add(Collections.<JsonNode>emptyList());
+        while (steps.size() <= index) {
+            steps.add(new StepRecord());
         }
         final int requestsBefore = http.requests("PUT").size();
 
@@ -256,7 +252,6 @@ public class CrossSdkScenariosTest {
                 assertTrue(where + ": events", expect.get("events").isEmpty());
                 return;
             case "switchbackPermutation":
-                // The result is compared in order, which is what orderedResult asks for.
                 assertEquals(where, expect.get("result"), MAPPER.valueToTree(SwitchbackAssigner.fisherYatesPermutation(
                         params.get("armCount").asInt(),
                         SwitchbackAssigner.baseHash(params.get("clusterUnit").asText(),
@@ -279,7 +274,7 @@ public class CrossSdkScenariosTest {
         }
         assertLoggedEvents(where, index, action, expect);
         if ("publish".equals(action)) {
-            assertPublishRequests(where, index, requestsBefore, expect);
+            assertPublishRequest(where, index, requestsBefore, expect);
         }
         for (final JsonNode event : expect.get("events")) {
             if ("refresh".equals(event.get("type").asText()) && event.has("data")) {
@@ -324,7 +319,7 @@ public class CrossSdkScenariosTest {
             types.add(event.type);
         }
         assertEquals(where + ": events", expected, types);
-        stepEvents.set(index, logged);
+        steps.get(index).events = logged;
 
         int i = 0;
         for (final JsonNode event : expect.get("events")) {
@@ -344,49 +339,42 @@ public class CrossSdkScenariosTest {
     // The event at the same position in an earlier step, as the cross-SDK runner resolves sameShapeAs.
     private JsonNode referenceEvent(String where, int index, int reference, int position) {
         assertTrue(where + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
-        final List<LoggedEvent> events = stepEvents.get(reference);
+        final List<LoggedEvent> events = steps.get(reference).events;
         assertTrue(where + ": step " + reference + " has no event " + position, position < events.size());
         final JsonNode data = events.get(position).data;
         assertTrue(where + ": step " + reference + " event " + position + " has no data", data != null);
         return data;
     }
 
-    // Each explicit publish sends exactly one request, whose body matches the expected publish data.
-    private void assertPublishRequests(String where, int index, int requestsBefore, JsonNode expect)
+    // An explicit publish sends exactly one request, as the core publishes all pending events in one
+    // PUT; its body matches the expected publish data.
+    private void assertPublishRequest(String where, int index, int requestsBefore, JsonNode expect)
             throws IOException {
         final List<RecordingHTTPClient.Request> requests = http.requests("PUT");
-        final List<JsonNode> published = new ArrayList<>();
+        JsonNode published = null;
         for (final JsonNode event : expect.get("events")) {
             if ("publish".equals(event.get("type").asText())) {
-                published.add(event);
+                assertTrue(where + ": one publish event per step", published == null);
+                published = event;
             }
         }
-        assertEquals(where + ": publish requests", published.size(), requests.size() - requestsBefore);
-        final List<JsonNode> bodies = new ArrayList<>();
-        for (int i = 0; i < published.size(); ++i) {
-            bodies.add(MAPPER.readTree(requests.get(requestsBefore + i).bodyString()));
+        assertEquals(where + ": publish requests", published != null ? 1 : 0, requests.size() - requestsBefore);
+        if (published == null) {
+            return;
         }
-        stepPublishBodies.set(index, bodies);
-        for (int i = 0; i < published.size(); ++i) {
-            final JsonNode event = published.get(i);
-            final String at = where + ": request body " + i;
-            if (event.has("sameShapeAs")) {
-                final int reference = event.get("sameShapeAs").asInt();
-                assertSameShape(at + " sameShapeAs step " + reference, bodies.get(i),
-                        referencePublishBody(at, index, reference, i));
-            }
-            if (event.has("data")) {
-                assertDataMatches(at, event, bodies.get(i));
-            }
+        final JsonNode body = MAPPER.readTree(requests.get(requestsBefore).bodyString());
+        steps.get(index).publishBody = body;
+        final String at = where + ": request body";
+        if (published.has("sameShapeAs")) {
+            final int reference = published.get("sameShapeAs").asInt();
+            assertTrue(at + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
+            final JsonNode referenceBody = steps.get(reference).publishBody;
+            assertTrue(at + ": step " + reference + " sent no publish request", referenceBody != null);
+            assertSameShape(at + " sameShapeAs step " + reference, body, referenceBody);
         }
-    }
-
-    private JsonNode referencePublishBody(String where, int index, int reference, int position) {
-        assertTrue(where + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
-        final List<JsonNode> bodies = stepPublishBodies.get(reference);
-        assertTrue(where + ": step " + reference + " has no publish request " + position,
-                position < bodies.size());
-        return bodies.get(position);
+        if (published.has("data")) {
+            assertDataMatches(at, published, body);
+        }
     }
 
     // The expected data is a subset of the actual: every expected field must be present and equal,
@@ -443,7 +431,6 @@ public class CrossSdkScenariosTest {
         return expected.equals(actual);
     }
 
-    // A one-to-one match in any order.
     static boolean matchesUnordered(JsonNode actual, JsonNode expected) {
         if (actual == null || !actual.isArray() || !expected.isArray() || actual.size() != expected.size()) {
             return false;
@@ -520,6 +507,11 @@ public class CrossSdkScenariosTest {
                 assertTrue(where + ": " + pattern.getKey() + "=" + value, value != null && regex.matcher(value).matches());
             }
         }
+    }
+
+    private static final class StepRecord {
+        List<LoggedEvent> events = Collections.emptyList();
+        JsonNode publishBody;
     }
 
     private static final class LoggedEvent {

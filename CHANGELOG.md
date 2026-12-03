@@ -18,8 +18,9 @@ The notes below compare this release with `main` before it, which built against 
 - Built with Android Gradle Plugin 8.13.2 and Gradle 8.14.8 (from 8.2.2 and 8.5). Building the SDK itself needs JDK 17 or later, and JDK 21 to run its unit tests on Android 16. This does not affect apps that use the SDK.
 - The unit tests run on Android 7.0, 14, 15 and 16 (API 24, 34, 35 and 36) under Robolectric 4.18.1, instead of on API 33 only. The cross-SDK scenarios are pinned to one cross-sdk-tests commit and include the assignment-rule and semver scenarios 324-332.
 
-### Known issue
+### Known issues
 
+- From the core (`core-api` 1.10.0; the JavaScript SDK 1.14 behaves the same way): a switchback reads its cluster once per period, at the first read of the experiment, `peekTreatment` and `peekVariableValue` included. If the cluster attribute changes after a peek and before the first exposing read in the same period, the exposure records the earlier cluster's variant, but the publish carries the new attribute value, and the collector resolves the exposure to the new cluster. Who is affected: only apps that receive switchback experiments and change a switchback's cluster attribute between a peek and the first exposing read in a period. Set the cluster attribute before the first read of the experiment in a period. This will be fixed in the core.
 - After you set an attribute, a context re-checks the audience and assignment rules of every cached assignment on each later read, not just once, until the assignment is rebuilt. Results are correct, but each such read rebuilds the attribute map and re-evaluates the audience: about 0.6–1 µs and about 1.9 KB allocated per read, instead of about 50–60 ns and no allocation with `core-api` 1.6.0 (HotSpot, one strict-audience experiment; not measured on ART). This is in the core (`core-api` 1.7.0 and later, including 1.10.0, and `core-api-java6` 1.9.0 and later) and will be fixed there; the Android SDK picks the fix up with the core release that has it.
 
 ### Dependencies

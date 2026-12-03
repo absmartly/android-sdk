@@ -45,13 +45,18 @@ def selected(scenarios, ranges):
     return [s for s in scenarios if any(lo <= number(s) <= hi for lo, hi in ranges)]
 
 
+_downloaded = {}
+
+
 def upstream(commit, ranges):
-    headers = {"Accept": "application/vnd.github.raw"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
-    request = urllib.request.Request(URL.format(commit=commit), headers=headers)
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return selected(json.load(response), ranges)
+    if commit not in _downloaded:
+        headers = {"Accept": "application/vnd.github.raw"}
+        if os.environ.get("GITHUB_TOKEN"):
+            headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+        request = urllib.request.Request(URL.format(commit=commit), headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            _downloaded[commit] = json.load(response)
+    return selected(_downloaded[commit], ranges)
 
 
 def update(name, commit):

@@ -93,8 +93,7 @@ task ship() {
     dependsOn('publish')
 }
 
-// The consumer rules reach apps only through the proguard.txt packaged in the AAR, so check that
-// the packaged file holds every rule of consumer-proguard-rules.pro.
+// The consumer rules reach apps only through the proguard.txt packaged in the AAR.
 tasks.register('checkConsumerProguardRules') {
     def aar = tasks.named('bundleReleaseAar').flatMap { it.archiveFile }
     def source = layout.projectDirectory.file('consumer-proguard-rules.pro')

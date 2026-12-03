@@ -66,7 +66,7 @@ The Android SDK ships with consumer ProGuard rules that are automatically applie
 
 #### Network Security
 
-Use an `https://` endpoint. Android blocks cleartext (`http://`) traffic for apps that target API level 28 or later unless the app's network security configuration allows it, and the SDK does not change that configuration.
+Use an `https://` endpoint. Do not rely on Android's cleartext policy (`android:usesCleartextTraffic` or a network security configuration) to stop an `http://` endpoint: Android enforces it on a best-effort basis, and the SDK's default HTTP client does not consult it.
 
 #### Auto Backup
 
@@ -422,6 +422,8 @@ context.publish();                                          // one exposure: the
 ### Switchback Experiments
 
 Switchback experiments need no new API: `getTreatment`, `peekTreatment` and the variable methods return the variant for the current time period, and the SDK emits one exposure per period while time moves forward. A switchback is clustered by attribute: the experiment links one or more unit types to an attribute path, so set those units and attributes on the context. The first linked unit whose attribute holds a value serves the experiment, and that value is its cluster; linked units without a value are skipped. If no linked unit gives a value, the units that give one disagree, or the value is outside the experiment's allowed values, the context gets the control variant and records no exposure, unless an override (`setOverride()`) is set for the experiment: the override still applies and is exposed. Holdouts do not apply to switchbacks. Assignment rules do apply, ahead of the time schedule.
+
+The cluster is read once per period, by the first `getTreatment`, `peekTreatment` or variable read of the experiment in that period, and later reads in the same period return the same variant. If you change a switchback's cluster attribute after a `peek` read and before the first exposing read in the same period, the exposure carries the variant of the earlier cluster, while the published attributes identify the new one, and the collector attributes the exposure to the new cluster. The JavaScript and Java SDKs behave the same way. Set the cluster attribute before the first read of the experiment in a period.
 
 ```java
 final Map<String, Object> store = new HashMap<>();

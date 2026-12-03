@@ -17,7 +17,6 @@ public class DependencyScopeTest {
             Class.forName("androidx.annotation.NonNull");
             fail("androidx.annotation is on the runtime classpath; declare it compileOnly");
         } catch (ClassNotFoundException expected) {
-            // compileOnly, as intended
         }
     }
 }

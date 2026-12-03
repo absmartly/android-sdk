@@ -54,7 +54,6 @@ public class CrossSdkScenarioMatchersTest {
                 json("[{\"t\":\"a\"},{\"t\":\"b\"}]")));
         assertFalse(CrossSdkScenariosTest.matchesUnordered(json("[{\"t\":\"a\"},{\"t\":\"a\"}]"),
                 json("[{\"t\":\"a\"},{\"t\":\"b\"}]")));
-        // Each actual element is used once: one "a" cannot satisfy two expected "a"s.
         assertFalse(CrossSdkScenariosTest.matchesUnordered(json("[{\"t\":\"a\"},{\"t\":\"b\"}]"),
                 json("[{\"t\":\"a\"},{\"t\":\"a\"}]")));
         assertFalse(CrossSdkScenariosTest.matchesUnordered(json("[{\"t\":\"a\"}]"),

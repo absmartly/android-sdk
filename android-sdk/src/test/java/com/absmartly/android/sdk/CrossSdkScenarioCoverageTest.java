@@ -55,7 +55,6 @@ public class CrossSdkScenarioCoverageTest {
         assertEquals(expected, new ArrayList<>(ids(false)));
     }
 
-    // The only scenarios skipped are the ones whose client ABSmartlyAndroid rejects (see UNSUPPORTED).
     @Test
     public void onlyTheUnsupportedClientScenariosAreSkipped() throws IOException {
         final List<Integer> expected = new ArrayList<>();

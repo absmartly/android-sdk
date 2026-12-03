@@ -82,7 +82,6 @@ public class PlatformContractTest {
                 "-dontwarn org.slf4j.impl.StaticLoggerBinder"}) {
             assertTrue(rule, rules.contains(rule));
         }
-        // A multi-line rule: checked as a whole, so a missing brace fails too.
         final String keepAnnotatedMembers = "-keepclassmembers class * {\n"
                 + "@com.fasterxml.jackson.annotation.* <fields>;\n"
                 + "@com.fasterxml.jackson.annotation.* <methods>;\n"
