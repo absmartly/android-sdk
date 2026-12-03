@@ -264,9 +264,8 @@ public class HandshakeTimeoutSocketFactoryTest {
             }
         };
         final AndroidHTTPClient client = AndroidHTTPClient.create(
-                com.absmartly.sdk.DefaultHTTPClientConfig.create().setMaxRetries(0), handler);
+                com.absmartly.sdk.DefaultHTTPClientConfig.create().setMaxRetries(0), handler, factory);
         try {
-            client.sslSocketFactoryForTests(factory);
             assertEquals(204, client.get("https://example.com/x", null, null).get(10, TimeUnit.SECONDS)
                     .getStatusCode());
         } finally {

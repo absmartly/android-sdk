@@ -90,7 +90,7 @@ public final class AndroidHTTPClient implements HTTPClient {
     /** A client with {@link DefaultHTTPClientConfig}'s defaults. */
     @NonNull
     public static AndroidHTTPClient create() {
-        return new AndroidHTTPClient(DefaultHTTPClientConfig.create(), null);
+        return new AndroidHTTPClient(DefaultHTTPClientConfig.create(), null, null);
     }
 
     /**
@@ -104,14 +104,21 @@ public final class AndroidHTTPClient implements HTTPClient {
      */
     @NonNull
     public static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config) {
-        return new AndroidHTTPClient(config, null);
+        return new AndroidHTTPClient(config, null, null);
     }
 
     // For tests: open connections with this handler instead of the platform default, for example
     // Android's own HTTP stack under Robolectric, whose default is the JDK's.
     @NonNull
     static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler) {
-        return new AndroidHTTPClient(config, handler);
+        return new AndroidHTTPClient(config, handler, null);
+    }
+
+    // For tests: also use this TLS socket factory instead of the one built from the configuration.
+    @NonNull
+    static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler,
+            @Nullable SSLSocketFactory sslSocketFactory) {
+        return new AndroidHTTPClient(config, handler, sslSocketFactory);
     }
 
     // Apache's pool limits and redirect cap, as DefaultHTTPClient configures them.
@@ -193,7 +200,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         REASON_PHRASES.put(511, "Network Authentication Required");
     }
 
-    private volatile SSLSocketFactory sslSocketFactory;
+    private final SSLSocketFactory sslSocketFactory;
     private final int connectTimeoutMs;
     private final long connectionRequestTimeoutMs;
     private final int maxRetries;
@@ -209,11 +216,12 @@ public final class AndroidHTTPClient implements HTTPClient {
     private volatile boolean closed;
     private final Object closeMonitor = new Object();
 
-    private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler) {
+    private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler,
+            @Nullable SSLSocketFactory sslSocketFactory) {
         this.handler = handler;
         this.connectTimeoutMs = (int) Math.min(Integer.MAX_VALUE,
                 notNegative(config.getConnectTimeout(), "duration"));
-        this.sslSocketFactory = new HandshakeTimeoutSocketFactory(
+        this.sslSocketFactory = sslSocketFactory != null ? sslSocketFactory : new HandshakeTimeoutSocketFactory(
                 sslContext(config.getSecurityProvider()).getSocketFactory(), connectTimeoutMs);
         this.connectionRequestTimeoutMs = notNegative(config.getConnectionRequestTimeout(), "duration");
         this.maxRetries = config.getMaxRetries();
@@ -620,6 +628,8 @@ public final class AndroidHTTPClient implements HTTPClient {
             final String mimeType = hasEntity ? mimeType(connection.getHeaderField("Content-Type")) : null;
             return new Exchange(new DefaultResponse(code, REASON_PHRASES.get(code), mimeType, content), location);
         } finally {
+            // A connection the JDK opened inside getResponseCode() to resend a GET may have set it.
+            HandshakeTimeoutSocketFactory.LAYERED.remove();
             synchronized (openConnections) {
                 openConnections.remove(connection);
             }
@@ -703,11 +713,6 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // For tests: the TLS socket factory connections use.
-    void sslSocketFactoryForTests(@NonNull SSLSocketFactory factory) {
-        this.sslSocketFactory = factory;
-    }
-
     // A blocked socket read ignores interrupts, so the connections are closed as well.
     private void cancelInProgress() {
         executor.shutdownNow();
@@ -726,11 +731,12 @@ public final class AndroidHTTPClient implements HTTPClient {
     // the connect timeout as its read timeout until its handshake completes, then none (Apache sets
     // no response timeout). exchange() clears it when connect() returns; a handshake listener
     // clears it for a connection the JDK opens inside getResponseCode() to resend a GET. The JDK
-    // runs that listener on another thread, so a resent GET whose response comes back within
-    // moments of the handshake, and later than the connect timeout, can still time out there; on
-    // Android the listener runs in the handshake. The handshake itself stays with the platform, which
-    // configures the socket and checks the host name first. Unconnected sockets are not supported,
-    // so the JDK also takes the layered path.
+    // runs that listener on another thread and fixes a read's timeout when the read starts, so when
+    // the listener runs late, the resent GET's response is read with the connect timeout and fails
+    // if it is slower than that; the failure is retried like any I/O failure. Apache never resends
+    // on its own. On Android the listener runs in the handshake. The handshake itself stays with
+    // the platform, which configures the socket and checks the host name first. Unconnected
+    // sockets are not supported, so the JDK also takes the layered path.
     static final class HandshakeTimeoutSocketFactory extends SSLSocketFactory {
         // The TLS socket the current thread's connect() layered, for exchange() to clear.
         static final ThreadLocal<Socket> LAYERED = new ThreadLocal<>();

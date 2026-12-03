@@ -763,7 +763,8 @@ public class AndroidHTTPClientTest {
     // A GET whose kept-alive connection drops is sent again on a new connection inside
     // getResponseCode() (the JDK's HttpURLConnection does this; Robolectric runs it with Conscrypt
     // TLS). That connection's handshake is bounded too, and its slow response arrives.
-    // HandshakeTimeoutSocketFactoryTest covers the JDK's late listener thread.
+    // HandshakeTimeoutSocketFactoryTest covers the request's own connection when the listener runs
+    // late, as on the JDK.
     @Test
     public void aResentGetOnANewTlsConnectionIsNotCutByTheHandshakeTimeout() throws Exception {
         final ServerSocket tls = tlsServer();
