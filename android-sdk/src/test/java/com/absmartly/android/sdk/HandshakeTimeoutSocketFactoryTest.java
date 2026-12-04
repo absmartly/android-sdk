@@ -67,8 +67,10 @@ public class HandshakeTimeoutSocketFactoryTest {
                 @Override
                 public void run() {
                     try {
-                        release.await(10, TimeUnit.SECONDS);
-                    } catch (InterruptedException ignored) {
+                        // The test always releases it, in a finally.
+                        release.await();
+                    } catch (InterruptedException e) {
+                        return;
                     }
                     for (final HandshakeCompletedListener listener : listeners) {
                         listener.handshakeCompleted(new HandshakeCompletedEvent(LateListenerSocket.this, null));

@@ -40,7 +40,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -228,8 +227,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final URLStreamHandler handler;
     // How long close() waits for requests in progress; tests shorten it.
     long closeGraceMs = CLOSE_GRACE_MS;
-    private final Semaphore totalConnections = new Semaphore(MAX_CONNECTIONS_TOTAL, true);
-    private final Map<String, Semaphore> routeConnections = new HashMap<>();
+    // Leased connections in total and per route, guarded by the lock of leases.
+    private final Map<String, Integer> leases = new HashMap<>();
+    private int totalLeases;
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
     private final Object closeMonitor = new Object();
@@ -645,7 +645,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 segments.add(segment);
             }
         }
-        if (input[input.length - 1].isEmpty()) {
+        if (input[input.length - 1].isEmpty() || segments.isEmpty()) {
             segments.add("");
         }
         for (final String segment : segments) {
@@ -713,29 +713,14 @@ public final class AndroidHTTPClient implements HTTPClient {
             // or decode the name and map it to another host (Android maps fullwidth digits).
             throw new java.net.UnknownHostException(authority.host);
         }
-        final Semaphore route = routeConnections(scheme, authority);
-        acquire(totalConnections);
-        try {
-            acquire(route);
-            try {
-                return exchange(request);
-            } finally {
-                route.release();
-            }
-        } finally {
-            totalConnections.release();
-        }
-    }
-
-    private synchronized Semaphore routeConnections(String scheme, Authority authority) {
         final int port = authority.port != -1 ? authority.port : ("https".equals(scheme) ? 443 : 80);
-        final String key = scheme + "://" + authority.host.toLowerCase(Locale.ROOT) + ":" + port;
-        Semaphore semaphore = routeConnections.get(key);
-        if (semaphore == null) {
-            semaphore = new Semaphore(MAX_CONNECTIONS_PER_ROUTE, true);
-            routeConnections.put(key, semaphore);
+        final String route = scheme + "://" + authority.host.toLowerCase(Locale.ROOT) + ":" + port;
+        lease(route);
+        try {
+            return exchange(request);
+        } finally {
+            release(route);
         }
-        return semaphore;
     }
 
     private static boolean isPlainHostName(String host) {
@@ -748,18 +733,46 @@ public final class AndroidHTTPClient implements HTTPClient {
         return true;
     }
 
-    // For tests: how many routes have a connection limit.
-    synchronized int routeCount() {
-        return routeConnections.size();
+    // For tests: the routes leased since the client was created.
+    int routeCount() {
+        synchronized (leases) {
+            return leases.size();
+        }
     }
 
-    // Apache leases a pooled connection for each execution and gives up after the connection
-    // request timeout (none when it is 0); the failure is not retried.
-    private void acquire(Semaphore semaphore) throws InterruptedException, TimeoutException {
-        if (connectionRequestTimeoutMs == 0) {
-            semaphore.acquire();
-        } else if (!semaphore.tryAcquire(connectionRequestTimeoutMs, TimeUnit.MILLISECONDS)) {
-            throw new TimeoutException("Connection request timed out after " + connectionRequestTimeoutMs + " ms");
+    // Apache leases a pooled connection for each execution, once both the total and the route
+    // limit have room, and gives up after the connection request timeout (none when it is 0); the
+    // failure is not retried. A request waiting for its route takes nothing from the total.
+    private void lease(String route) throws InterruptedException, TimeoutException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs);
+        synchronized (leases) {
+            while (true) {
+                final Integer leased = leases.get(route);
+                if (totalLeases < MAX_CONNECTIONS_TOTAL && (leased == null || leased < MAX_CONNECTIONS_PER_ROUTE)) {
+                    leases.put(route, leased == null ? 1 : leased + 1);
+                    totalLeases++;
+                    return;
+                }
+                if (connectionRequestTimeoutMs == 0) {
+                    leases.wait();
+                } else {
+                    final long remainingNs = deadline - System.nanoTime();
+                    if (remainingNs <= 0) {
+                        throw new TimeoutException("Connection request timed out after " + connectionRequestTimeoutMs
+                                + " ms");
+                    }
+                    // Rounded up: wait(0) would wait forever.
+                    leases.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
+                }
+            }
+        }
+    }
+
+    private void release(String route) {
+        synchronized (leases) {
+            leases.put(route, leases.get(route) - 1);
+            totalLeases--;
+            leases.notifyAll();
         }
     }
 
@@ -767,6 +780,11 @@ public final class AndroidHTTPClient implements HTTPClient {
         final URL url = handler != null ? new URL(null, request.uri.toString(), handler) : request.uri.toURL();
         final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         synchronized (openConnections) {
+            // Under the lock close() takes its snapshot with, so a connection is either refused
+            // here or cancelled by close().
+            if (closed) {
+                throw new CancellationException("Request execution cancelled");
+            }
             openConnections.add(connection);
         }
         try {
