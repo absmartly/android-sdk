@@ -598,6 +598,12 @@ public class AndroidHTTPClientTest {
                 {"/%E4%B8%AD?%E4%B8%AD=%C3%A9", "http://req.example:81/%E4%B8%AD?%E4%B8%AD=%C3%A9"},
                 {"http://U@API_SERVER:8/x", "http://U@api_server:8/x"},
                 {"//API_SERVER/../x", "http://api_server/x"},
+                {"http://x@y@HOST_A/y", "http://x@y%40host_a/y"},
+                {"http://%6Cocalhost:8/y", "http://localhost:8/y"},
+                {"http://API%5FSERVER/y", "http://api_server/y"},
+                {"http://api_server:/y", "http://api_server/y"},
+                {"http://a:b:c/y", "http://a:b:c/y"},
+                {"http://A_B:+1/y", "http://a_b:1/y"},
         };
         for (final String[] c : cases) {
             assertEquals(c[0], c[1], AndroidHTTPClient.locationUri(URI.create("http://req.example:81/a/b?q=1"), c[0])
@@ -627,7 +633,11 @@ public class AndroidHTTPClientTest {
     public void aUrlApacheCannotRouteFailsWithoutRetrying() throws Exception {
         final String[][] cases = {
                 {"http:///x", "Target host is not specified"},
+                {"http://a:b:c/y", "Target host is not specified"},
+                {"http://host:1:/y", "Target host is not specified"},
+                {"http://a_b:12x/y", "Target host is not specified"},
                 {"//127.0.0.1/x", "Protocol scheme is not specified"},
+                {"//:1/x", "Protocol scheme is not specified"},
                 {"FTP://127.0.0.1/x", "Unroutable protocol scheme: ftp://127.0.0.1"},
         };
         client(DefaultHTTPClientConfig.create().setMaxRetries(3));
@@ -715,6 +725,40 @@ public class AndroidHTTPClientTest {
         assertTrue(String.valueOf(redirected), redirected instanceof java.net.ProtocolException);
         assertEquals("Redirect URI does not specify a valid host name: http://:" + port + "/y", redirected.getMessage());
         assertEquals(1, server.arrivals.size());
+    }
+
+    // Apache takes the host after the first '@' of an authority the URI parser rejects, so a
+    // second '@' stays in the host name, which no lookup resolves; the platform must not connect to
+    // what follows it.
+    @Test
+    public void aSecondAtSignStaysInTheHostName() throws Exception {
+        final String url = "http://x@y@127.0.0.1:" + server.socket.getLocalPort() + "/y";
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setMaxRetries(1)).get(url, null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.net.UnknownHostException);
+        assertEquals("y@127.0.0.1", failure.getMessage());
+        assertTrue(server.arrivals.isEmpty());
+    }
+
+    // An upper-case host the URI parser rejects shares the route, and so the per-route connection
+    // limit, of its lower-case form, as in Apache's pool.
+    @Test
+    public void anUnparsedHostsRouteIgnoresCase() throws Exception {
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(0));
+        assertTrue(failure(http.get("http://a_b.invalid/x", null, null)) instanceof java.net.UnknownHostException);
+        assertTrue(failure(http.get("http://A_B.invalid:80/x", null, null)) instanceof java.net.UnknownHostException);
+        assertEquals(1, http.routeCount());
+    }
+
+    // A percent-encoded host in a Location is decoded, as Apache's normalization does.
+    @Test
+    public void aRedirectToAPercentEncodedHostIsFollowed() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://%6Cocalhost:" + server.socket.getLocalPort()
+                + "/y\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        assertEquals(200, await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null))
+                .getStatusCode());
+        server.next();
+        assertEquals("/y", server.next().target);
     }
 
     @Test
