@@ -45,6 +45,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.HandshakeCompletedEvent;
@@ -229,7 +230,8 @@ public final class AndroidHTTPClient implements HTTPClient {
     // How long close() waits for requests in progress; tests shorten it.
     long closeGraceMs = CLOSE_GRACE_MS;
     // Leased connections in total and per route, and the requests waiting for one in arrival
-    // order, all guarded by the lock of leases.
+    // order, all guarded by leaseLock.
+    private final java.util.concurrent.locks.ReentrantLock leaseLock = new java.util.concurrent.locks.ReentrantLock();
     private final Map<String, Integer> leases = new HashMap<>();
     private final LinkedList<Waiter> waiters = new LinkedList<>();
     private int totalLeases;
@@ -738,20 +740,28 @@ public final class AndroidHTTPClient implements HTTPClient {
 
     // For tests: the routes leased since the client was created.
     int routeCount() {
-        synchronized (leases) {
+        leaseLock.lock();
+        try {
             return leases.size();
+        } finally {
+            leaseLock.unlock();
         }
     }
 
     // For tests: the connections leased now.
     int leasedCount() {
-        synchronized (leases) {
+        leaseLock.lock();
+        try {
             return totalLeases;
+        } finally {
+            leaseLock.unlock();
         }
     }
 
-    private static final class Waiter {
+    private final class Waiter {
         final String route;
+        // Signalled when this waiter is granted, so a release wakes only that waiter.
+        final Condition grantedSignal = leaseLock.newCondition();
         boolean granted;
 
         Waiter(String route) {
@@ -766,7 +776,8 @@ public final class AndroidHTTPClient implements HTTPClient {
     // 0); the failure is not retried.
     private void lease(String route) throws InterruptedException, TimeoutException {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs);
-        synchronized (leases) {
+        leaseLock.lock();
+        try {
             if (tryLease(route)) {
                 return;
             }
@@ -775,15 +786,14 @@ public final class AndroidHTTPClient implements HTTPClient {
             try {
                 while (!waiter.granted) {
                     if (connectionRequestTimeoutMs == 0) {
-                        leases.wait();
+                        waiter.grantedSignal.await();
                     } else {
                         final long remainingNs = deadline - System.nanoTime();
                         if (remainingNs <= 0) {
                             throw new TimeoutException("Connection request timed out after "
                                     + connectionRequestTimeoutMs + " ms");
                         }
-                        // Rounded up: wait(0) would wait forever.
-                        leases.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
+                        waiter.grantedSignal.awaitNanos(remainingNs);
                     }
                 }
             } catch (InterruptedException | TimeoutException e) {
@@ -796,10 +806,12 @@ public final class AndroidHTTPClient implements HTTPClient {
                 }
                 throw e;
             }
+        } finally {
+            leaseLock.unlock();
         }
     }
 
-    // Under the lock of leases.
+    // Under leaseLock.
     private boolean tryLease(String route) {
         final Integer leased = leases.get(route);
         if (totalLeases >= MAX_CONNECTIONS_TOTAL || (leased != null && leased >= MAX_CONNECTIONS_PER_ROUTE)) {
@@ -811,7 +823,8 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private void release(String route) {
-        synchronized (leases) {
+        leaseLock.lock();
+        try {
             leases.put(route, leases.get(route) - 1);
             totalLeases--;
             // One connection was freed, so at most one waiter can have room: the first in arrival
@@ -821,10 +834,12 @@ public final class AndroidHTTPClient implements HTTPClient {
                 if (tryLease(waiter.route)) {
                     waiter.granted = true;
                     pending.remove();
-                    leases.notifyAll();
+                    waiter.grantedSignal.signal();
                     return;
                 }
             }
+        } finally {
+            leaseLock.unlock();
         }
     }
 
