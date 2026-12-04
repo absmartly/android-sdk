@@ -70,8 +70,9 @@ import javax.net.ssl.SSLSocketFactory;
  *   Accept-Encoding header is sent instead.</li>
  *   <li>User-Agent, Accept and connection management headers are the platform's, and the
  *   platform encodes header values and paths: non-ASCII bytes go out as UTF-8, where Apache sends
- *   ISO-8859-1. Of two Content-Type headers a caller passes, the platform sends the last; Apache
- *   the first.</li>
+ *   ISO-8859-1. Android also removes "." and ".." segments from the path of the URL it is given;
+ *   Apache sends them. Of two Content-Type headers a caller passes, the platform sends the last;
+ *   Apache the first.</li>
  *   <li>The platform applies the app's cleartext policy to {@code http://} URLs on Android 9
  *   (API 28) and later; Apache does not consult it.</li>
  *   <li>When a connection drops after a GET was sent and before its response arrives, the
@@ -85,9 +86,10 @@ import javax.net.ssl.SSLSocketFactory;
  *   <li>A URL whose scheme is not http or https fails with Apache's "Unroutable protocol scheme",
  *   also when it gives a port; Apache then sends the HTTP request to that port.</li>
  *   <li>A host name that is not a valid URI host (an underscore, say) is looked up only when it
- *   is printable ASCII without '@' or '%'. Others fail with an {@link java.net.UnknownHostException}
- *   without a lookup, because Android would map look-alike characters to another host. Apache
- *   looks them up as they are, which only a hosts file could resolve.</li>
+ *   is printable ASCII without '@' or '%', and, in a redirect's Location, only when it has nothing
+ *   but letters, digits, '-', '.', '_' and '~'. Others fail with an
+ *   {@link java.net.UnknownHostException} without a lookup, because Android would map look-alike
+ *   characters to another host. Apache looks them up, which only a hosts file could resolve.</li>
  *   <li>The platform consults the app-wide {@link java.net.CookieHandler} and
  *   {@link java.net.Authenticator}, which no connection can opt out of. With a CookieHandler
  *   installed, cookies a server sets are stored there and sent with later requests to that host;
