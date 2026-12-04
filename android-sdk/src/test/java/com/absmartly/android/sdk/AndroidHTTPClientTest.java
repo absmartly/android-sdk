@@ -760,6 +760,24 @@ public class AndroidHTTPClientTest {
         assertEquals(1, http.routeCount());
     }
 
+    // The look-alike guard applies to the host of an unparsed authority only: a parsed host, a '~'
+    // or an encoded '@' in the user info goes to the lookup and gets a route.
+    @Test
+    public void plainHostsGoToTheLookup() throws Exception {
+        final String[] urls = {
+                "http://[::1%25lo]:1/x", "http://a~b_c.invalid/x", "http://u%40x@a_b.invalid/x",
+        };
+        for (int i = 0; i < urls.length; i++) {
+            final AndroidHTTPClient http = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0));
+            try {
+                assertTrue(urls[i], failure(http.get(urls[i], null, null)) instanceof IOException);
+                assertEquals(urls[i], 1, http.routeCount());
+            } finally {
+                http.close();
+            }
+        }
+    }
+
     // A decoded ':' stays part of the host name, so the redirect does not reach that port.
     @Test
     public void aRedirectToAnEncodedColonDoesNotReachThePort() throws Exception {

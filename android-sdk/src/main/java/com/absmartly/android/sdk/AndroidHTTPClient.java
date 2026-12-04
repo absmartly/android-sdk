@@ -84,6 +84,10 @@ import javax.net.ssl.SSLSocketFactory;
  *   it.</li>
  *   <li>A URL whose scheme is not http or https fails with Apache's "Unroutable protocol scheme",
  *   also when it gives a port; Apache then sends the HTTP request to that port.</li>
+ *   <li>A host name that is not a valid URI host (an underscore, say) is looked up only when it
+ *   is printable ASCII without '@' or '%'. Others fail with an {@link java.net.UnknownHostException}
+ *   without a lookup, because Android would map look-alike characters to another host. Apache
+ *   looks them up as they are, which only a hosts file could resolve.</li>
  *   <li>The platform consults the app-wide {@link java.net.CookieHandler} and
  *   {@link java.net.Authenticator}, which no connection can opt out of. With a CookieHandler
  *   installed, cookies a server sets are stored there and sent with later requests to that host;
