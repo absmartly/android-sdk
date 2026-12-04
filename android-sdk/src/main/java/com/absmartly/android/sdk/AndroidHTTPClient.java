@@ -235,6 +235,8 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final Map<String, Integer> leases = new HashMap<>();
     private final LinkedList<Waiter> waiters = new LinkedList<>();
     private int totalLeases;
+    // For tests: how often a waiting request woke up.
+    private long waiterWakeUps;
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
     private final Object closeMonitor = new Object();
@@ -748,6 +750,16 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // For tests: how often a waiting request woke up.
+    long waiterWakeUps() {
+        leaseLock.lock();
+        try {
+            return waiterWakeUps;
+        } finally {
+            leaseLock.unlock();
+        }
+    }
+
     // For tests: the connections leased now.
     int leasedCount() {
         leaseLock.lock();
@@ -795,6 +807,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                         }
                         waiter.grantedSignal.awaitNanos(remainingNs);
                     }
+                    waiterWakeUps++;
                 }
             } catch (InterruptedException | TimeoutException e) {
                 // A timeout is only thrown while not granted; an interrupt (close()) can arrive

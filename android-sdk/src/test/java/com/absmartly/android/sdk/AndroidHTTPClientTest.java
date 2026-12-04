@@ -1798,6 +1798,30 @@ public class AndroidHTTPClientTest {
         assertEquals(204, await(http.get("http://a.test/after", null, null)).getStatusCode());
     }
 
+    // A released connection wakes only the request it is granted to, so a hand-off costs the same
+    // however many requests wait.
+    @Test
+    public void aReleaseWakesOnlyTheGrantedWaiter() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        final List<CompletableFuture<HTTPClient.Response>> requests = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 50; ++i) {
+            requests.add(http.get("http://a.test/x", null, null));
+        }
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        // Let the 50 waiters queue up.
+        Thread.sleep(200);
+        final long before = http.waiterWakeUps();
+        held.answers("a.test").release(5);
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 5);
+        Thread.sleep(100);
+        assertEquals(5, http.waiterWakeUps() - before);
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 45);
+        for (final CompletableFuture<HTTPClient.Response> request : requests) {
+            assertEquals(204, await(request).getStatusCode());
+        }
+    }
+
     // Every lease is given back: more requests than the total limit, one after another, all get a
     // connection.
     @Test
