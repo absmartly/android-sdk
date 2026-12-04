@@ -82,6 +82,8 @@ import javax.net.ssl.SSLSocketFactory;
  *   <li>A response whose Content-Type names an unsupported charset fails at once with that
  *   exception. Apache sends the request again up to the retry limit and then never completes
  *   it.</li>
+ *   <li>A URL whose scheme is not http or https fails with Apache's "Unroutable protocol scheme",
+ *   also when it gives a port; Apache then sends the HTTP request to that port.</li>
  *   <li>The platform consults the app-wide {@link java.net.CookieHandler} and
  *   {@link java.net.Authenticator}, which no connection can opt out of. With a CookieHandler
  *   installed, cookies a server sets are stored there and sent with later requests to that host;
@@ -590,14 +592,14 @@ public final class AndroidHTTPClient implements HTTPClient {
             return new Authority(userInfo, rest, port);
         }
 
-        // As Apache rebuilds it after normalizing: the host decoded and in lower case, with an '@'
-        // in it encoded.
+        // As Apache rebuilds it after normalizing: the host decoded, in lower case and encoded again,
+        // so that a decoded ':' or '@' stays part of the host name.
         String normalized() {
             final StringBuilder out = new StringBuilder();
             if (userInfo != null) {
                 out.append(userInfo).append('@');
             }
-            out.append(percentDecode(host).toLowerCase(Locale.ROOT).replace("@", "%40"));
+            percentEncode(out, percentDecode(host).toLowerCase(Locale.ROOT), StandardCharsets.UTF_8, false);
             if (port != -1) {
                 out.append(':').append(port);
             }
@@ -694,14 +696,14 @@ public final class AndroidHTTPClient implements HTTPClient {
             // Apache's HttpHost rejects it.
             throw new IllegalArgumentException("Host name must not be empty");
         }
+        final String scheme = request.uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            final String host = request.uri.getHost() != null ? request.uri.getHost() : authority.host;
+            throw new UnroutableException("Unroutable protocol scheme: " + scheme + "://" + host);
+        }
         if (authority.host.indexOf('@') >= 0) {
             // No name with an '@' resolves; the platform would split the authority elsewhere.
             throw new java.net.UnknownHostException(authority.host);
-        }
-        final String scheme = request.uri.getScheme().toLowerCase(Locale.ROOT);
-        if (!"http".equals(scheme) && !"https".equals(scheme)) {
-            throw new UnroutableException("Unroutable protocol scheme: " + scheme + "://"
-                    + request.uri.getRawAuthority());
         }
         final Semaphore route = routeConnections(scheme, authority);
         acquire(totalConnections);

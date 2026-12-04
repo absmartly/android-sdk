@@ -604,6 +604,7 @@ public class AndroidHTTPClientTest {
                 {"http://api_server:/y", "http://api_server/y"},
                 {"http://a:b:c/y", "http://a:b:c/y"},
                 {"http://A_B:+1/y", "http://a_b:1/y"},
+                {"http://127.0.0.1%3A8/y", "http://127.0.0.1%3A8/y"},
         };
         for (final String[] c : cases) {
             assertEquals(c[0], c[1], AndroidHTTPClient.locationUri(URI.create("http://req.example:81/a/b?q=1"), c[0])
@@ -639,6 +640,7 @@ public class AndroidHTTPClientTest {
                 {"//127.0.0.1/x", "Protocol scheme is not specified"},
                 {"//:1/x", "Protocol scheme is not specified"},
                 {"FTP://127.0.0.1/x", "Unroutable protocol scheme: ftp://127.0.0.1"},
+                {"ftp://x@y@a_b/x", "Unroutable protocol scheme: ftp://y@a_b"},
         };
         client(DefaultHTTPClientConfig.create().setMaxRetries(3));
         for (final String[] c : cases) {
@@ -725,6 +727,11 @@ public class AndroidHTTPClientTest {
         assertTrue(String.valueOf(redirected), redirected instanceof java.net.ProtocolException);
         assertEquals("Redirect URI does not specify a valid host name: http://:" + port + "/y", redirected.getMessage());
         assertEquals(1, server.arrivals.size());
+
+        // An authority Apache finds no host in (a port that is not a number) fails the same way.
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://a:b:c/y\r\nContent-Length: 0\r\n"));
+        final Throwable unparsed = failure(client.get(server.url("/x"), null, null));
+        assertEquals("Redirect URI does not specify a valid host name: http://a:b:c/y", unparsed.getMessage());
     }
 
     // Apache takes the host after the first '@' of an authority the URI parser rejects, so a
@@ -747,6 +754,19 @@ public class AndroidHTTPClientTest {
         assertTrue(failure(http.get("http://a_b.invalid/x", null, null)) instanceof java.net.UnknownHostException);
         assertTrue(failure(http.get("http://A_B.invalid:80/x", null, null)) instanceof java.net.UnknownHostException);
         assertEquals(1, http.routeCount());
+    }
+
+    // A decoded ':' stays part of the host name, so the redirect does not reach that port.
+    @Test
+    public void aRedirectToAnEncodedColonDoesNotReachThePort() throws Exception {
+        final int port = server.socket.getLocalPort();
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1%3A" + port
+                + "/y\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final Throwable failure = failure(client(DefaultHTTPClientConfig.create().setMaxRetries(0))
+                .get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(failure), failure instanceof java.net.UnknownHostException);
+        assertEquals(1, server.arrivals.size());
     }
 
     // A percent-encoded host in a Location is decoded, as Apache's normalization does.
