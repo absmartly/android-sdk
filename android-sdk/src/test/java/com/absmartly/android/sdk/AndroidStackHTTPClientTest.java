@@ -165,6 +165,43 @@ public class AndroidStackHTTPClientTest {
         }
     }
 
+    // Android decodes a host name and maps look-alike characters (fullwidth digits, the ideographic
+    // full stop, a soft hyphen) to ASCII; Apache looks the name up as it is, which fails. Neither a
+    // URL nor a redirect reaches the mapped host.
+    @Test
+    public void aLookAlikeHostDoesNotReachTheHostItMapsTo() throws Exception {
+        final int port = server.socket.getLocalPort();
+        final String[] hosts = {
+                "%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1", "127%E3%80%820%E3%80%820%E3%80%821", "127.0.0.1%C2%AD",
+        };
+        // The raw characters, which a header cannot carry as they are, only in a URL.
+        try {
+            await(client.get("http://\uFF11\uFF12\uFF17.0.0.1:" + port + "/y", null, null));
+            org.junit.Assert.fail("the fullwidth host was answered");
+        } catch (java.util.concurrent.ExecutionException e) {
+            org.junit.Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof java.net.UnknownHostException);
+        }
+        for (final String host : hosts) {
+            final String url = "http://" + host + ":" + port + "/y";
+            try {
+                await(client.get(url, null, null));
+                org.junit.Assert.fail(url + " was answered");
+            } catch (java.util.concurrent.ExecutionException e) {
+                org.junit.Assert.assertTrue(url + ": " + e.getCause(), e.getCause() instanceof java.net.UnknownHostException);
+            }
+            server.replies.add(AndroidHTTPClientTest.Reply.raw("HTTP/1.1 302 Found\r\nLocation: " + url
+                    + "\r\nContent-Length: 0\r\n"));
+            try {
+                await(client.get(server.url("/x"), null, null));
+                org.junit.Assert.fail(url + " was followed");
+            } catch (java.util.concurrent.ExecutionException e) {
+                org.junit.Assert.assertTrue(url + ": " + e.getCause(), e.getCause() instanceof java.net.UnknownHostException);
+            }
+        }
+        // Only the redirecting requests reached the server.
+        assertEquals(hosts.length, server.arrivals.size());
+    }
+
     @Test
     public void requestsReuseAKeptAliveConnection() throws Exception {
         assertEquals(1, AndroidHTTPClientTest.connectionsForThreeGets(client));

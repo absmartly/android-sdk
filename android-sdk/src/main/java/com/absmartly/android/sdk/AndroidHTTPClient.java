@@ -701,8 +701,10 @@ public final class AndroidHTTPClient implements HTTPClient {
             final String host = request.uri.getHost() != null ? request.uri.getHost() : authority.host;
             throw new UnroutableException("Unroutable protocol scheme: " + scheme + "://" + host);
         }
-        if (authority.host.indexOf('@') >= 0) {
-            // No name with an '@' resolves; the platform would split the authority elsewhere.
+        if (request.uri.getHost() == null && !isPlainHostName(authority.host)) {
+            // Apache looks the name up as it is, and no name with an '@', a '%' or a character
+            // outside printable ASCII resolves. The platform would split the authority elsewhere,
+            // or decode the name and map it to another host (Android maps fullwidth digits).
             throw new java.net.UnknownHostException(authority.host);
         }
         final Semaphore route = routeConnections(scheme, authority);
@@ -728,6 +730,16 @@ public final class AndroidHTTPClient implements HTTPClient {
             routeConnections.put(key, semaphore);
         }
         return semaphore;
+    }
+
+    private static boolean isPlainHostName(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            final char c = host.charAt(i);
+            if (c <= ' ' || c > '~' || c == '@' || c == '%') {
+                return false;
+            }
+        }
+        return true;
     }
 
     // For tests: how many routes have a connection limit.

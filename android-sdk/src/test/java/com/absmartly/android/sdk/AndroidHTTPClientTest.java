@@ -605,6 +605,9 @@ public class AndroidHTTPClientTest {
                 {"http://a:b:c/y", "http://a:b:c/y"},
                 {"http://A_B:+1/y", "http://a_b:1/y"},
                 {"http://127.0.0.1%3A8/y", "http://127.0.0.1%3A8/y"},
+                {"http://A%C3%A9_B/y", "http://a%C3%A9_b/y"},
+                {"http://%E4%B8%AD_c/y", "http://%E4%B8%AD_c/y"},
+                {"http://A%20B/y", "http://a%20b/y"},
         };
         for (final String[] c : cases) {
             assertEquals(c[0], c[1], AndroidHTTPClient.locationUri(URI.create("http://req.example:81/a/b?q=1"), c[0])
@@ -641,6 +644,7 @@ public class AndroidHTTPClientTest {
                 {"//:1/x", "Protocol scheme is not specified"},
                 {"FTP://127.0.0.1/x", "Unroutable protocol scheme: ftp://127.0.0.1"},
                 {"ftp://x@y@a_b/x", "Unroutable protocol scheme: ftp://y@a_b"},
+                {"ftp://127.0.0.1:21/x", "Unroutable protocol scheme: ftp://127.0.0.1"},
         };
         client(DefaultHTTPClientConfig.create().setMaxRetries(3));
         for (final String[] c : cases) {
