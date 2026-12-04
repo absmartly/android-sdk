@@ -1664,6 +1664,79 @@ public class AndroidHTTPClientTest {
         assertTrue(server.arrivals.isEmpty());
     }
 
+    // A request still connecting when close() starts completes within the grace period: only the
+    // forced close cancels it.
+    @Test
+    public void aRequestConnectingDuringTheGracePeriodCompletes() throws Exception {
+        final java.util.concurrent.CountDownLatch connecting = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch proceed = new java.util.concurrent.CountDownLatch(1);
+        final java.net.URLStreamHandler handler = new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(final java.net.URL url) throws IOException {
+                final java.net.HttpURLConnection real = (java.net.HttpURLConnection) new java.net.URL(url.toString())
+                        .openConnection();
+                return new java.net.HttpURLConnection(url) {
+                    @Override
+                    public void connect() throws IOException {
+                        connecting.countDown();
+                        try {
+                            proceed.await();
+                        } catch (InterruptedException e) {
+                            throw new IOException(e);
+                        }
+                        real.connect();
+                        connected = true;
+                    }
+
+                    @Override
+                    public int getResponseCode() throws IOException {
+                        return real.getResponseCode();
+                    }
+
+                    @Override
+                    public InputStream getInputStream() throws IOException {
+                        return real.getInputStream();
+                    }
+
+                    @Override
+                    public void disconnect() {
+                        real.disconnect();
+                    }
+
+                    @Override
+                    public boolean usingProxy() {
+                        return false;
+                    }
+                };
+            }
+        };
+        final AndroidHTTPClient http = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0), handler);
+        http.closeGraceMs = 30000;
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final CompletableFuture<HTTPClient.Response> request = http.get(server.url("/x"), null, null);
+        final Thread closer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                http.close();
+            }
+        });
+        try {
+            assertTrue(connecting.await(5, TimeUnit.SECONDS));
+            closer.start();
+            // close() is in its grace period once it waits for the request.
+            final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (closer.getState() != Thread.State.TIMED_WAITING) {
+                assertTrue("close() did not start waiting", System.nanoTime() < until);
+                Thread.sleep(5);
+            }
+        } finally {
+            proceed.countDown();
+        }
+        assertEquals(200, await(request).getStatusCode());
+        closer.join(10000);
+        assertFalse(closer.isAlive());
+    }
+
     // A connection handler whose requests answer 204 once the test lets requests to their host,
     // recording the order in which they open, so a test controls how long each lease is held.
     static final class HeldConnections extends java.net.URLStreamHandler {
@@ -1878,6 +1951,28 @@ public class AndroidHTTPClientTest {
         assertEquals("a.test/live", held.opened.get(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE));
         held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
         assertEquals(204, await(live).getStatusCode());
+        for (final CompletableFuture<HTTPClient.Response> request : busy) {
+            assertEquals(204, await(request).getStatusCode());
+        }
+        assertEquals(0, http.leasedCount());
+    }
+
+    // With the default connection request timeout, a waiter that has not reached its deadline gets
+    // the released connection.
+    @Test
+    public void aWaiterWithTheDefaultTimeoutGetsAReleasedConnection() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0), held);
+        client = http;
+        final List<CompletableFuture<HTTPClient.Response>> busy = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            busy.add(http.get("http://a.test/busy", null, null));
+        }
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        final CompletableFuture<HTTPClient.Response> waiting = http.get("http://a.test/waiting", null, null);
+        awaitWaiting(http, 1);
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 1);
+        assertEquals(204, await(waiting).getStatusCode());
         for (final CompletableFuture<HTTPClient.Response> request : busy) {
             assertEquals(204, await(request).getStatusCode());
         }

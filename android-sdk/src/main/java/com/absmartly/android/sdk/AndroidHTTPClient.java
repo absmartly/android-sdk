@@ -1072,10 +1072,13 @@ public final class AndroidHTTPClient implements HTTPClient {
 
     // A blocked socket read ignores interrupts, so the connections are closed as well.
     private void cancelInProgress() {
+        // Before the interrupts, so that a connect() they end early already sees it.
+        synchronized (openConnections) {
+            cancelled = true;
+        }
         executor.shutdownNow();
         final List<HttpURLConnection> connections;
         synchronized (openConnections) {
-            cancelled = true;
             connections = new ArrayList<>(openConnections);
         }
         for (final HttpURLConnection connection : connections) {
