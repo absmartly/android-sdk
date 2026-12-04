@@ -1,6 +1,6 @@
 {
  "source": "absmartly/cross-sdk-tests test_scenarios_complete.json, scenarios 203-227",
- "commit": "2b8e927f90182a0e46e1cb5a680b34faa74a1865",
+ "commit": "d171c9356ab6d41e29c2385b8eec343c88a7d8e4",
  "scenarios": [
   {
    "name": "203 - Holdouts - Held-Out Unit Suppresses Covered Experiment",

@@ -12,7 +12,6 @@ import com.absmartly.sdk.Client;
 import com.absmartly.sdk.ClientConfig;
 import com.absmartly.sdk.ContextConfig;
 import com.absmartly.sdk.DefaultContextEventHandler;
-import com.absmartly.sdk.DefaultHTTPClient;
 import com.absmartly.sdk.DefaultHTTPClientConfig;
 import com.absmartly.sdk.HTTPClient;
 import com.absmartly.sdk.json.ContextData;
@@ -73,7 +72,7 @@ public class ABSmartlyAndroid implements Closeable {
                 if (securityProvider != null) {
                     config.setSecurityProvider(securityProvider);
                 }
-                return DefaultHTTPClient.create(config);
+                return AndroidHTTPClient.create(config);
             }
         };
     }
@@ -246,8 +245,9 @@ public class ABSmartlyAndroid implements Closeable {
         }
 
         /**
-         * The security provider for HTTPS connections. On Android 6.0 (API 23) and earlier the
-         * default provider does not work; pass {@code Conscrypt.newProvider()} there.
+         * The security provider for HTTPS connections, for example {@code Conscrypt.newProvider()}.
+         * By default the platform's provider is used, which works on every supported Android
+         * version.
          */
         public Builder securityProvider(@Nullable Provider securityProvider) {
             this.securityProvider = securityProvider;

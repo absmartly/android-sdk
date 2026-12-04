@@ -15,12 +15,11 @@ import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-
-import java8.util.concurrent.CompletableFuture;
-import java8.util.function.Function;
+import java.util.function.Function;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -40,9 +39,9 @@ import com.absmartly.sdk.json.Exposure;
 import com.absmartly.sdk.json.PublishEvent;
 import com.absmartly.sdk.json.Unit;
 
-// Ported from absmartly/java-sdk v1.9.0 core-api/src/test/java/com/absmartly/sdk/ContextHoldoutTest.java
-// (JUnit 4 instead of 5, java8.util futures for core-api-java6), run against the core-api-java6 jar
-// the SDK depends on. Re-port it from the matching java-sdk tag whenever that dependency is bumped.
+// Ported from absmartly/java-sdk v1.10.0 core-api/src/test/java/com/absmartly/sdk/ContextHoldoutTest.java
+// (JUnit 4 instead of 5), run against the core-api jar the SDK depends on. Re-port it from the
+// matching java-sdk tag whenever that dependency is bumped.
 //
 // A holdout arrives as an ordinary experiment entry (in ContextData.holdouts, not .experiments) so
 // its variant semantics are: variant 0 = held out (no experimentation at all), variant 1 = exposed.
@@ -233,28 +232,33 @@ public class ContextHoldoutTest {
     }
 
     Object getAssignment(Context context, String experimentName) throws Exception {
-        final Method method = Context.class.getDeclaredMethod("getAssignment", String.class);
+        final Method method = Context.class.getDeclaredMethod("getAssignment", String.class, long.class);
         method.setAccessible(true);
-        return method.invoke(context, experimentName);
+        return method.invoke(context, experimentName, clock.millis());
     }
 
     Object exposeTreatmentAssignment(Context context, Object assignment) throws Exception {
-        final Method method = Context.class.getDeclaredMethod("exposeTreatmentAssignment", assignment.getClass());
+        final Method method = Context.class.getDeclaredMethod("exposeTreatmentAssignment", String.class,
+                assignment.getClass(), long.class);
         method.setAccessible(true);
-        return method.invoke(context, assignment);
+        return method.invoke(context, assignmentName(assignment), assignment, clock.millis());
+    }
+
+    String assignmentName(Object assignment) throws Exception {
+        final Field field = assignment.getClass().getDeclaredField("name");
+        field.setAccessible(true);
+        return (String) field.get(assignment);
     }
 
     int getExposedTreatmentVariant(Context context, Object assignment) throws Exception {
-        final Method method = Context.class.getDeclaredMethod("getExposedTreatmentVariant", assignment.getClass());
-        method.setAccessible(true);
-        return (Integer) method.invoke(context, assignment);
+        return assignmentVariant(exposeTreatmentAssignment(context, assignment));
     }
 
     Object exposeVariableAssignment(Context context, String key, Object assignment) throws Exception {
         final Method method = Context.class.getDeclaredMethod("exposeVariableAssignment", String.class,
-                assignment.getClass());
+                assignment.getClass(), long.class);
         method.setAccessible(true);
-        return method.invoke(context, key, assignment);
+        return method.invoke(context, key, assignment, clock.millis());
     }
 
     void retireAssignment(Object assignment) throws Exception {
@@ -270,9 +274,10 @@ public class ContextHoldoutTest {
     }
 
     Object settleExposure(Context context, Object assignment, Function<Object, Object> resolver) throws Exception {
-        final Method method = Context.class.getDeclaredMethod("settleExposure", assignment.getClass(), Function.class);
+        final Method method = Context.class.getDeclaredMethod("settleExposure", assignment.getClass(), long.class,
+                Function.class);
         method.setAccessible(true);
-        return method.invoke(context, assignment, resolver);
+        return method.invoke(context, assignment, clock.millis(), resolver);
     }
 
     // A held-out unit gets control values and emits only the holdout exposure.

@@ -11,8 +11,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-
-import java8.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletableFuture;
 
 /** Records requests and answers them in-process, so tests exercise the real Client code path. */
 final class RecordingHTTPClient implements HTTPClient {

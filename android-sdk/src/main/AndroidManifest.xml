@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The SDK fetches context data from and publishes events to the ABsmartly collector. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
 </manifest>
