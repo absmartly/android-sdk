@@ -594,11 +594,18 @@ public class AndroidHTTPClientTest {
                 {"../../../x", "http://req.example:81/x"},
                 {"/a//b/", "http://req.example:81/a/b/"},
                 {"/a/%2e%2e/b", "http://req.example:81/b"},
+                {"/%C3%A9/x", "http://req.example:81/%C3%A9/x"},
+                {"/%E4%B8%AD?%E4%B8%AD=%C3%A9", "http://req.example:81/%E4%B8%AD?%E4%B8%AD=%C3%A9"},
+                {"http://U@API_SERVER:8/x", "http://U@api_server:8/x"},
+                {"//API_SERVER/../x", "http://api_server/x"},
         };
         for (final String[] c : cases) {
             assertEquals(c[0], c[1], AndroidHTTPClient.locationUri(URI.create("http://req.example:81/a/b?q=1"), c[0])
                     .toString());
         }
+        // From a request to a host the URI parser rejects.
+        assertEquals("http://api_server:81/a/x", AndroidHTTPClient.locationUri(URI.create("http://API_SERVER:81/a/b"), "x")
+                .toString());
     }
 
     // A protocol-relative Location keeps the request's scheme, and an empty-path one goes to "/".
@@ -685,10 +692,29 @@ public class AndroidHTTPClientTest {
         assertTrue(server.arrivals.isEmpty());
 
         // A redirect to such a host is followed to the lookup too.
+        server.arrivals.clear();
         server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://api_server.invalid:"
                 + server.socket.getLocalPort() + "/y\r\nContent-Length: 0\r\n"));
         final Throwable redirected = failure(client.get(server.url("/x"), null, null));
         assertTrue(String.valueOf(redirected), redirected instanceof java.net.UnknownHostException);
+    }
+
+    // An empty host fails before any connection, as with Apache: a URL with IllegalArgumentException
+    // (Apache's HttpHost), a redirect with a ProtocolException.
+    @Test
+    public void anEmptyHostFailsBeforeConnecting() throws Exception {
+        final int port = server.socket.getLocalPort();
+        client(DefaultHTTPClientConfig.create().setMaxRetries(3));
+        for (final String url : new String[] {"http://:" + port + "/x", "http://u@:" + port + "/x"}) {
+            final Throwable failure = failure(client.get(url, null, null));
+            assertTrue(url + ": " + failure, failure instanceof IllegalArgumentException);
+            assertEquals("Host name must not be empty", failure.getMessage());
+        }
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://:" + port + "/y\r\nContent-Length: 0\r\n"));
+        final Throwable redirected = failure(client.get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(redirected), redirected instanceof java.net.ProtocolException);
+        assertEquals("Redirect URI does not specify a valid host name: http://:" + port + "/y", redirected.getMessage());
+        assertEquals(1, server.arrivals.size());
     }
 
     @Test

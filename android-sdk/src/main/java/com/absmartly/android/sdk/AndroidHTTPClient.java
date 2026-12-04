@@ -472,7 +472,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 throw new ProtocolException("Circular redirect to '" + redirectUri + "'");
             }
             redirectLocations.add(redirectUri);
-            if (redirectUri.getRawAuthority() == null) {
+            if (!hasHost(redirectUri)) {
                 throw new ProtocolException("Redirect URI does not specify a valid host name: " + redirectUri);
             }
             final boolean toGet = ((code == 301 || code == 302) && "POST".equals(current.method))
@@ -520,7 +520,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 }
             } else if (uri.getRawAuthority() != null) {
                 // A host the URI parser does not accept, left to the name lookup as Apache does.
-                rebuilt.append("//").append(uri.getRawAuthority());
+                rebuilt.append("//").append(rawAuthority(uri));
             }
             final String path = uri.getRawPath();
             rebuilt.append(path == null || path.isEmpty() ? "/" : path);
@@ -542,6 +542,35 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // The authority of a URI whose host the URI parser rejects (an underscore, say), with the host
+    // in lower case as Apache gives it; null without an authority. The host part is empty for
+    // "http://:80/".
+    @Nullable
+    private static String rawAuthority(URI uri) {
+        final String authority = uri.getRawAuthority();
+        if (authority == null || uri.getHost() != null) {
+            return authority;
+        }
+        final int at = authority.lastIndexOf('@');
+        final int colon = authority.lastIndexOf(':');
+        final int end = colon > at ? colon : authority.length();
+        return authority.substring(0, at + 1) + authority.substring(at + 1, end).toLowerCase(Locale.ROOT)
+                + authority.substring(end);
+    }
+
+    private static boolean hasHost(URI uri) {
+        if (uri.getHost() != null) {
+            return true;
+        }
+        final String authority = uri.getRawAuthority();
+        if (authority == null) {
+            return false;
+        }
+        final int at = authority.lastIndexOf('@');
+        final int colon = authority.lastIndexOf(':');
+        return (colon > at ? colon : authority.length()) > at + 1;
+    }
+
     // URIBuilder.normalizeSyntax: a lower-case host; each path segment decoded and encoded again
     // with the unreserved set, without empty and dot segments (a trailing slash stays); each query
     // parameter decoded and encoded again, without parameters that have an empty name.
@@ -556,7 +585,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 out.append(':').append(uri.getPort());
             }
         } else {
-            out.append(uri.getRawAuthority());
+            out.append(rawAuthority(uri));
         }
         final String[] input = uri.getRawPath().split("/", -1);
         final List<String> segments = new ArrayList<>();
@@ -619,6 +648,10 @@ public final class AndroidHTTPClient implements HTTPClient {
         if (request.uri.getRawAuthority() == null) {
             throw new UnroutableException("Target host is not specified");
         }
+        if (!hasHost(request.uri)) {
+            // Apache's HttpHost rejects it.
+            throw new IllegalArgumentException("Host name must not be empty");
+        }
         if (request.uri.getScheme() == null) {
             throw new UnroutableException("Protocol scheme is not specified");
         }
@@ -646,8 +679,8 @@ public final class AndroidHTTPClient implements HTTPClient {
         final int port = uri.getPort() != -1 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
         // A host the URI parser does not accept, such as one with an underscore, is left to the
         // platform's name lookup, which fails it as Apache's does.
-        final String host = uri.getHost() != null ? uri.getHost() : String.valueOf(uri.getRawAuthority());
-        final String key = scheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
+        final String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : rawAuthority(uri);
+        final String key = scheme + "://" + host + ":" + port;
         Semaphore semaphore = routeConnections.get(key);
         if (semaphore == null) {
             semaphore = new Semaphore(MAX_CONNECTIONS_PER_ROUTE, true);
