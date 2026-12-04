@@ -239,6 +239,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     private long waiterWakeUps;
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
+    // Set by the forced close under the lock of openConnections, which a connection checks once
+    // connected: disconnect() does nothing to a connection that has not connected yet.
+    private boolean cancelled;
     private final Object closeMonitor = new Object();
 
     private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler,
@@ -750,11 +753,32 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // For tests: the requests waiting for a connection.
+    int waitingCount() {
+        leaseLock.lock();
+        try {
+            return waiters.size();
+        } finally {
+            leaseLock.unlock();
+        }
+    }
+
     // For tests: how often a waiting request woke up.
     long waiterWakeUps() {
         leaseLock.lock();
         try {
             return waiterWakeUps;
+        } finally {
+            leaseLock.unlock();
+        }
+    }
+
+    // For tests: queues a waiter on the http route of host whose deadline has passed and that never
+    // wakes, as a waiting request does between its deadline and its next wake-up.
+    void queueExpiredWaiterForTests(String host) {
+        leaseLock.lock();
+        try {
+            waiters.add(new Waiter("http://" + host + ":80", System.nanoTime() - 1));
         } finally {
             leaseLock.unlock();
         }
@@ -772,12 +796,19 @@ public final class AndroidHTTPClient implements HTTPClient {
 
     private final class Waiter {
         final String route;
+        // System.nanoTime() after which the waiter gives up; Long.MAX_VALUE without a timeout.
+        final long deadline;
         // Signalled when this waiter is granted, so a release wakes only that waiter.
         final Condition grantedSignal = leaseLock.newCondition();
         boolean granted;
 
-        Waiter(String route) {
+        Waiter(String route, long deadline) {
             this.route = route;
+            this.deadline = deadline;
+        }
+
+        boolean expired() {
+            return deadline != Long.MAX_VALUE && System.nanoTime() - deadline >= 0;
         }
     }
 
@@ -793,7 +824,7 @@ public final class AndroidHTTPClient implements HTTPClient {
             if (tryLease(route)) {
                 return;
             }
-            final Waiter waiter = new Waiter(route);
+            final Waiter waiter = new Waiter(route, connectionRequestTimeoutMs == 0 ? Long.MAX_VALUE : deadline);
             waiters.add(waiter);
             try {
                 while (!waiter.granted) {
@@ -841,9 +872,14 @@ public final class AndroidHTTPClient implements HTTPClient {
             leases.put(route, leases.get(route) - 1);
             totalLeases--;
             // One connection was freed, so at most one waiter can have room: the first in arrival
-            // order whose route has it.
+            // order whose route has it. As in Apache's processPendingRequest, a waiter past its
+            // deadline is dropped, not granted; it times out when it wakes.
             for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
                 final Waiter waiter = pending.next();
+                if (waiter.expired()) {
+                    pending.remove();
+                    continue;
+                }
                 if (tryLease(waiter.route)) {
                     waiter.granted = true;
                     pending.remove();
@@ -914,6 +950,13 @@ public final class AndroidHTTPClient implements HTTPClient {
                 HandshakeTimeoutSocketFactory.LAYERED.remove();
                 if (layered != null && !layered.isClosed()) {
                     layered.setSoTimeout(0);
+                }
+            }
+            synchronized (openConnections) {
+                // Connected after the forced close took its snapshot, which could not disconnect it.
+                // Connected before, it was disconnected and its I/O fails.
+                if (cancelled) {
+                    throw new CancellationException("Request execution cancelled");
                 }
             }
             if (request.body != null) {
@@ -1032,6 +1075,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         executor.shutdownNow();
         final List<HttpURLConnection> connections;
         synchronized (openConnections) {
+            cancelled = true;
             connections = new ArrayList<>(openConnections);
         }
         for (final HttpURLConnection connection : connections) {

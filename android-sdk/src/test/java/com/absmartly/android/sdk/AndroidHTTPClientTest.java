@@ -666,13 +666,19 @@ public class AndroidHTTPClientTest {
     static int connectionsForThreeGets(HTTPClient http) throws Exception {
         final ServerSocket keepAlive = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         final AtomicInteger accepted = new AtomicInteger();
-        final List<Socket> sockets = Collections.synchronizedList(new ArrayList<Socket>());
+        final List<Socket> sockets = new ArrayList<>();
+        final boolean[] stopping = new boolean[1];
         final Thread acceptor = new Thread(new Runnable() {
             @Override
             public void run() {
                 while (!keepAlive.isClosed()) {
                     try (Socket socket = keepAlive.accept()) {
-                        sockets.add(socket);
+                        synchronized (sockets) {
+                            if (stopping[0]) {
+                                return;
+                            }
+                            sockets.add(socket);
+                        }
                         accepted.incrementAndGet();
                         final InputStream in = socket.getInputStream();
                         String line;
@@ -698,12 +704,13 @@ public class AndroidHTTPClientTest {
             }
             return accepted.get();
         } finally {
-            keepAlive.close();
             synchronized (sockets) {
+                stopping[0] = true;
                 for (final Socket socket : sockets) {
                     socket.close();
                 }
             }
+            keepAlive.close();
             acceptor.join(5000);
         }
     }
@@ -1534,6 +1541,8 @@ public class AndroidHTTPClientTest {
                 Thread.sleep(10);
             }
             assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, held.size());
+            // The other 200 are waiting for the route, not still on their way to the pool.
+            awaitWaiting(http, AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
             server.replies.add(Reply.of(200, "OK", null, ""));
             assertEquals(200, http.get(server.url("/other"), null, null).get(5, TimeUnit.SECONDS).getStatusCode());
         } finally {
@@ -1583,9 +1592,73 @@ public class AndroidHTTPClientTest {
         final AndroidHTTPClient http = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0), handler);
         http.closeGraceMs = 50;
         final CompletableFuture<HTTPClient.Response> request = http.get(server.url("/x"), null, null);
-        assertTrue(opening.await(5, TimeUnit.SECONDS));
-        http.close();
-        closedNow.countDown();
+        try {
+            assertTrue(opening.await(5, TimeUnit.SECONDS));
+        } finally {
+            http.close();
+            closedNow.countDown();
+        }
+        final Throwable failure = failure(request);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertTrue(server.arrivals.isEmpty());
+    }
+
+    // A forced close also cancels a request that registered its connection but has not connected:
+    // disconnect() cannot stop it, so it is refused once connected.
+    @Test
+    public void aRequestConnectingAtForcedCloseIsCancelled() throws Exception {
+        final java.util.concurrent.CountDownLatch connecting = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closedNow = new java.util.concurrent.CountDownLatch(1);
+        final java.net.URLStreamHandler handler = new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(final java.net.URL url) throws IOException {
+                final java.net.HttpURLConnection real = (java.net.HttpURLConnection) new java.net.URL(url.toString())
+                        .openConnection();
+                return new java.net.HttpURLConnection(url) {
+                    @Override
+                    public void connect() throws IOException {
+                        connecting.countDown();
+                        try {
+                            closedNow.await();
+                        } catch (InterruptedException e) {
+                            // close() interrupts the worker; a blocking connect would go on.
+                        }
+                        real.connect();
+                        connected = true;
+                    }
+
+                    @Override
+                    public int getResponseCode() throws IOException {
+                        return real.getResponseCode();
+                    }
+
+                    @Override
+                    public InputStream getInputStream() throws IOException {
+                        return real.getInputStream();
+                    }
+
+                    @Override
+                    public void disconnect() {
+                        real.disconnect();
+                    }
+
+                    @Override
+                    public boolean usingProxy() {
+                        return false;
+                    }
+                };
+            }
+        };
+        final AndroidHTTPClient http = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0), handler);
+        http.closeGraceMs = 50;
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final CompletableFuture<HTTPClient.Response> request = http.get(server.url("/x"), null, null);
+        try {
+            assertTrue(connecting.await(5, TimeUnit.SECONDS));
+        } finally {
+            http.close();
+            closedNow.countDown();
+        }
         final Throwable failure = failure(request);
         assertTrue(String.valueOf(failure), failure instanceof CancellationException);
         assertTrue(server.arrivals.isEmpty());
@@ -1647,6 +1720,15 @@ public class AndroidHTTPClientTest {
         }
     }
 
+    // Waits until the client has this many requests queued for a connection.
+    static void awaitWaiting(AndroidHTTPClient http, int count) throws InterruptedException {
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (http.waitingCount() != count && System.nanoTime() < until) {
+            Thread.sleep(2);
+        }
+        assertEquals(count, http.waitingCount());
+    }
+
     private AndroidHTTPClient heldClient(HeldConnections held, long connectionRequestTimeoutMs) {
         client = AndroidHTTPClient.create(DefaultHTTPClientConfig.create().setMaxRetries(0)
                 .setConnectionRequestTimeout(connectionRequestTimeoutMs), held);
@@ -1667,7 +1749,7 @@ public class AndroidHTTPClientTest {
         for (int i = 0; i < 10; ++i) {
             requests.add(http.get("http://a.test/w" + i, null, null));
             // Each joins the queue before the next arrives.
-            Thread.sleep(50);
+            awaitWaiting(http, i + 1);
         }
         for (int i = 0; i < 10; ++i) {
             held.answers("a.test").release();
@@ -1696,7 +1778,8 @@ public class AndroidHTTPClientTest {
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
         requests.add(http.get("http://idle.test/x", null, null));
-        Thread.sleep(200);
+        // Queued by the total limit while all 200 connections are in use.
+        awaitWaiting(http, 1);
         assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL, held.opened.size());
         held.answers("r0.test").release();
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL + 1);
@@ -1728,9 +1811,9 @@ public class AndroidHTTPClientTest {
         }
         held.awaitOpened(2 * AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
         requests.add(http.get("http://a.test/waiting", null, null));
-        Thread.sleep(50);
+        awaitWaiting(http, 1);
         requests.add(http.get("http://b.test/waiting", null, null));
-        Thread.sleep(50);
+        awaitWaiting(http, 2);
         // Answer one B request: its connection must go to B's waiter, though A's came first.
         held.answers("b.test").release();
         held.awaitOpened(2 * AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 1);
@@ -1760,7 +1843,7 @@ public class AndroidHTTPClientTest {
         // Waiters on two idle routes, held by the total only.
         requests.add(http.get("http://p.test/x", null, null));
         requests.add(http.get("http://q.test/x", null, null));
-        Thread.sleep(100);
+        awaitWaiting(http, 2);
         // Two connections end at once: both waiters must be sent.
         held.answers("r0.test").release(2);
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL + 2);
@@ -1770,6 +1853,32 @@ public class AndroidHTTPClientTest {
         held.answers("p.test").release();
         held.answers("q.test").release();
         for (final CompletableFuture<HTTPClient.Response> request : requests) {
+            assertEquals(204, await(request).getStatusCode());
+        }
+        assertEquals(0, http.leasedCount());
+    }
+
+    // A waiter past its deadline is not granted a freed connection, even before it wakes to time
+    // out, as Apache's pool drops expired pending requests; the next waiter gets it.
+    @Test
+    public void anExpiredWaiterIsNotGrantedAConnection() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        final List<CompletableFuture<HTTPClient.Response>> busy = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            busy.add(http.get("http://a.test/busy", null, null));
+        }
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        // An expired waiter that has not woken yet, ahead of a live one.
+        http.queueExpiredWaiterForTests("a.test");
+        final CompletableFuture<HTTPClient.Response> live = http.get("http://a.test/live", null, null);
+        awaitWaiting(http, 2);
+        held.answers("a.test").release();
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 1);
+        assertEquals("a.test/live", held.opened.get(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE));
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        assertEquals(204, await(live).getStatusCode());
+        for (final CompletableFuture<HTTPClient.Response> request : busy) {
             assertEquals(204, await(request).getStatusCode());
         }
         assertEquals(0, http.leasedCount());
@@ -1809,12 +1918,11 @@ public class AndroidHTTPClientTest {
             requests.add(http.get("http://a.test/x", null, null));
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
-        // Let the 50 waiters queue up.
-        Thread.sleep(200);
+        awaitWaiting(http, 50);
         final long before = http.waiterWakeUps();
         held.answers("a.test").release(5);
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 5);
-        Thread.sleep(100);
+        awaitWaiting(http, 45);
         assertEquals(5, http.waiterWakeUps() - before);
         held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 45);
         for (final CompletableFuture<HTTPClient.Response> request : requests) {
