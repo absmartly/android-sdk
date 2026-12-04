@@ -165,6 +165,11 @@ public class AndroidStackHTTPClientTest {
         }
     }
 
+    @Test
+    public void requestsReuseAKeptAliveConnection() throws Exception {
+        assertEquals(1, AndroidHTTPClientTest.connectionsForThreeGets(client));
+    }
+
     // A server that accepts TCP and never answers the TLS handshake: the connect timeout ends each
     // attempt and the request is retried, as with Apache.
     @Test

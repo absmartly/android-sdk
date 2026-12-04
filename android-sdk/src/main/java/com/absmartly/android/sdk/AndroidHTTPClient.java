@@ -318,7 +318,13 @@ public final class AndroidHTTPClient implements HTTPClient {
             rawQuery = encodeQuery(parameters, StandardCharsets.UTF_8, false);
         }
         final StringBuilder target = new StringBuilder();
-        target.append(uri.getScheme()).append("://").append(uri.getRawAuthority()).append(path);
+        if (uri.getScheme() != null) {
+            target.append(uri.getScheme()).append(':');
+        }
+        if (uri.getRawAuthority() != null) {
+            target.append("//").append(uri.getRawAuthority());
+        }
+        target.append(path);
         if (rawQuery != null) {
             target.append('?').append(rawQuery);
         }
@@ -429,10 +435,11 @@ public final class AndroidHTTPClient implements HTTPClient {
             final Exchange exchange;
             try {
                 exchange = executeOnce(current);
-            } catch (MalformedResponseException | HttpRetryException e) {
-                // Apache does not retry a response it cannot parse (a ParseException). Android
-                // throws HttpRetryException when a response asks it to resend a streamed body,
-                // which Apache would have returned instead of sending the body again.
+            } catch (MalformedResponseException | UnroutableException | HttpRetryException e) {
+                // Apache does not retry a response it cannot parse (a ParseException) or a request it
+                // cannot route (a ProtocolException). Android throws HttpRetryException when a
+                // response asks it to resend a streamed body, which Apache would have returned
+                // instead of sending the body again.
                 throw e;
             } catch (IOException e) {
                 if (closed || execCount > maxRetries) {
@@ -465,7 +472,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 throw new ProtocolException("Circular redirect to '" + redirectUri + "'");
             }
             redirectLocations.add(redirectUri);
-            if (redirectUri.getHost() == null) {
+            if (redirectUri.getRawAuthority() == null) {
                 throw new ProtocolException("Redirect URI does not specify a valid host name: " + redirectUri);
             }
             final boolean toGet = ((code == 301 || code == 302) && "POST".equals(current.method))
@@ -491,32 +498,41 @@ public final class AndroidHTTPClient implements HTTPClient {
         return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
     }
 
-    // Apache's DefaultRedirectStrategy: the normalized Location with a lower-case host, resolved
-    // against the request URI when relative.
+    // Apache's DefaultRedirectStrategy: the normalized Location with a lower-case host and "/" for
+    // an empty path, rebuilt from the raw components, so that percent-encoded
+    // characters stay encoded. A relative Location is resolved against the request URI, and its
+    // syntax is then normalized as URIUtils.resolve does.
     static URI locationUri(URI requestUri, String location) throws ProtocolException {
         try {
             URI uri = new URI(location).normalize();
-            if (uri.getHost() != null) {
-                // From the raw components, so that percent-encoded characters stay encoded.
-                final StringBuilder lowered = new StringBuilder(uri.getScheme()).append("://");
-                if (uri.getRawUserInfo() != null) {
-                    lowered.append(uri.getRawUserInfo()).append('@');
-                }
-                lowered.append(uri.getHost().toLowerCase(Locale.ROOT));
-                if (uri.getPort() != -1) {
-                    lowered.append(':').append(uri.getPort());
-                }
-                lowered.append(uri.getRawPath());
-                if (uri.getRawQuery() != null) {
-                    lowered.append('?').append(uri.getRawQuery());
-                }
-                if (uri.getRawFragment() != null) {
-                    lowered.append('#').append(uri.getRawFragment());
-                }
-                uri = new URI(lowered.toString());
+            final StringBuilder rebuilt = new StringBuilder();
+            if (uri.getScheme() != null) {
+                rebuilt.append(uri.getScheme()).append(':');
             }
+            if (uri.getHost() != null) {
+                rebuilt.append("//");
+                if (uri.getRawUserInfo() != null) {
+                    rebuilt.append(uri.getRawUserInfo()).append('@');
+                }
+                rebuilt.append(uri.getHost().toLowerCase(Locale.ROOT));
+                if (uri.getPort() != -1) {
+                    rebuilt.append(':').append(uri.getPort());
+                }
+            } else if (uri.getRawAuthority() != null) {
+                // A host the URI parser does not accept, left to the name lookup as Apache does.
+                rebuilt.append("//").append(uri.getRawAuthority());
+            }
+            final String path = uri.getRawPath();
+            rebuilt.append(path == null || path.isEmpty() ? "/" : path);
+            if (uri.getRawQuery() != null) {
+                rebuilt.append('?').append(uri.getRawQuery());
+            }
+            if (uri.getRawFragment() != null) {
+                rebuilt.append('#').append(uri.getRawFragment());
+            }
+            uri = new URI(rebuilt.toString());
             if (!uri.isAbsolute()) {
-                uri = requestUri.resolve(uri).normalize();
+                uri = normalizeSyntax(requestUri.resolve(uri));
             }
             return uri;
         } catch (URISyntaxException | IllegalArgumentException e) {
@@ -524,6 +540,56 @@ public final class AndroidHTTPClient implements HTTPClient {
             exception.initCause(e);
             throw exception;
         }
+    }
+
+    // URIBuilder.normalizeSyntax: a lower-case host; each path segment decoded and encoded again
+    // with the unreserved set, without empty and dot segments (a trailing slash stays); each query
+    // parameter decoded and encoded again, without parameters that have an empty name.
+    private static URI normalizeSyntax(URI uri) throws URISyntaxException {
+        final StringBuilder out = new StringBuilder(uri.getScheme()).append("://");
+        if (uri.getHost() != null) {
+            if (uri.getRawUserInfo() != null) {
+                out.append(uri.getRawUserInfo()).append('@');
+            }
+            out.append(uri.getHost().toLowerCase(Locale.ROOT));
+            if (uri.getPort() != -1) {
+                out.append(':').append(uri.getPort());
+            }
+        } else {
+            out.append(uri.getRawAuthority());
+        }
+        final String[] input = uri.getRawPath().split("/", -1);
+        final List<String> segments = new ArrayList<>();
+        for (final String raw : input) {
+            final String segment = percentDecode(raw);
+            if (segment.isEmpty() || ".".equals(segment)) {
+                continue;
+            }
+            if ("..".equals(segment)) {
+                if (!segments.isEmpty()) {
+                    segments.remove(segments.size() - 1);
+                }
+            } else {
+                segments.add(segment);
+            }
+        }
+        if (input[input.length - 1].isEmpty()) {
+            segments.add("");
+        }
+        for (final String segment : segments) {
+            out.append('/');
+            percentEncode(out, segment, StandardCharsets.UTF_8, false);
+        }
+        if (uri.getRawQuery() != null) {
+            final List<Map.Entry<String, String>> parameters = parseQuery(uri.getRawQuery());
+            if (!parameters.isEmpty()) {
+                out.append('?').append(encodeQuery(parameters, StandardCharsets.UTF_8, false));
+            }
+        }
+        if (uri.getRawFragment() != null) {
+            out.append('#').append(uri.getRawFragment());
+        }
+        return new URI(out.toString());
     }
 
     private void checkOpen() {
@@ -549,6 +615,18 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private Exchange executeOnce(Request request) throws Exception {
+        // Apache's RoutingSupport and DefaultRoutePlanner.
+        if (request.uri.getRawAuthority() == null) {
+            throw new UnroutableException("Target host is not specified");
+        }
+        if (request.uri.getScheme() == null) {
+            throw new UnroutableException("Protocol scheme is not specified");
+        }
+        final String scheme = request.uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new UnroutableException("Unroutable protocol scheme: " + scheme + "://"
+                    + request.uri.getRawAuthority());
+        }
         final Semaphore route = routeConnections(request.uri);
         acquire(totalConnections);
         try {
@@ -854,6 +932,13 @@ public final class AndroidHTTPClient implements HTTPClient {
             if (cause != null) {
                 initCause(cause);
             }
+        }
+    }
+
+    // A request with no host or with a scheme other than http and https, which is not retried.
+    private static final class UnroutableException extends ProtocolException {
+        UnroutableException(String message) {
+            super(message);
         }
     }
 

@@ -568,6 +568,113 @@ public class AndroidHTTPClientTest {
         assertEquals("/p%2Fq?x=a%26b", server.next().target);
     }
 
+    // Each Location resolves to the URI Apache's DefaultRedirectStrategy.getLocationURI gives for a
+    // request to http://req.example:81/a/b?q=1 (measured with httpclient5 5.1.3).
+    @Test
+    public void redirectLocationsResolveAsInApache() throws Exception {
+        final String[][] cases = {
+                {"//OTHER.host/p%2F", "http://other.host/p%2F"},
+                {"//OTHER.host", "http://other.host/"},
+                {"//u@OTHER.host:9/x?y#z", "http://u@other.host:9/x?y#z"},
+                {"http://us%40er:p@HOST/x", "http://us%40er:p@host/x"},
+                {"http://HOST", "http://host/"},
+                {"http://HOST/x?#f", "http://host/x?#f"},
+                {"http://HOST/../x", "http://host/../x"},
+                {"http://api_server/x", "http://api_server/x"},
+                {"?only=query", "http://req.example:81/?only=query"},
+                {"#frag", "http://req.example:81/#frag"},
+                {"", "http://req.example:81/"},
+                {"x?", "http://req.example:81/a/x"},
+                {"x?=v", "http://req.example:81/a/x"},
+                {"x?a=1&&b=2", "http://req.example:81/a/x?a=1&b=2"},
+                {"x?a=%41&b=c+d", "http://req.example:81/a/x?a=A&b=c%2Bd"},
+                {"%7Euser/a%20b", "http://req.example:81/a/~user/a%20b"},
+                {"/a:b", "http://req.example:81/a%3Ab"},
+                {"/p/a%2Fb", "http://req.example:81/p/a%2Fb"},
+                {"../../../x", "http://req.example:81/x"},
+                {"/a//b/", "http://req.example:81/a/b/"},
+                {"/a/%2e%2e/b", "http://req.example:81/b"},
+        };
+        for (final String[] c : cases) {
+            assertEquals(c[0], c[1], AndroidHTTPClient.locationUri(URI.create("http://req.example:81/a/b?q=1"), c[0])
+                    .toString());
+        }
+    }
+
+    // A protocol-relative Location keeps the request's scheme, and an empty-path one goes to "/".
+    @Test
+    public void protocolRelativeAndEmptyPathRedirectsAreFollowed() throws Exception {
+        final int port = server.socket.getLocalPort();
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: //LOCALHOST:" + port + "/p%2Fq\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: #frag\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        assertEquals(200, await(client(DefaultHTTPClientConfig.create()).get(server.url("/x"), null, null))
+                .getStatusCode());
+        assertEquals("/x", server.next().target);
+        assertEquals("/p%2Fq", server.next().target);
+        assertEquals("/", server.next().target);
+    }
+
+    // As Apache's route planner: a URL without a host or with another scheme fails once.
+    @Test
+    public void aUrlApacheCannotRouteFailsWithoutRetrying() throws Exception {
+        final String[][] cases = {
+                {"http:///x", "Target host is not specified"},
+                {"//127.0.0.1/x", "Protocol scheme is not specified"},
+                {"FTP://127.0.0.1/x", "Unroutable protocol scheme: ftp://127.0.0.1"},
+        };
+        client(DefaultHTTPClientConfig.create().setMaxRetries(3));
+        for (final String[] c : cases) {
+            final Throwable failure = failure(client.get(c[0], null, null));
+            assertTrue(c[0] + ": " + failure, failure instanceof java.net.ProtocolException);
+            assertEquals(c[0], c[1], failure.getMessage());
+        }
+    }
+
+    // Requests reuse a kept-alive connection, as Apache's pool does.
+    @Test
+    public void requestsReuseAKeptAliveConnection() throws Exception {
+        assertEquals(1, connectionsForThreeGets(client(DefaultHTTPClientConfig.create())));
+    }
+
+    // Serves "ok" keep-alive and returns how many connections three GETs took.
+    static int connectionsForThreeGets(HTTPClient http) throws Exception {
+        final ServerSocket keepAlive = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        final AtomicInteger accepted = new AtomicInteger();
+        final Thread acceptor = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!keepAlive.isClosed()) {
+                    try (Socket socket = keepAlive.accept()) {
+                        accepted.incrementAndGet();
+                        final InputStream in = socket.getInputStream();
+                        String line;
+                        while ((line = Server.readLine(in)) != null) {
+                            while ((line = Server.readLine(in)) != null && !line.isEmpty()) {
+                            }
+                            socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                                    .getBytes(StandardCharsets.ISO_8859_1));
+                            socket.getOutputStream().flush();
+                        }
+                    } catch (IOException e) {
+                        return;
+                    }
+                }
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
+        try {
+            for (int i = 0; i < 3; i++) {
+                assertEquals(200, await(http.get("http://127.0.0.1:" + keepAlive.getLocalPort() + "/x", null, null))
+                        .getStatusCode());
+            }
+            return accepted.get();
+        } finally {
+            keepAlive.close();
+        }
+    }
+
     // A host the URI parser does not accept (an underscore) fails the name lookup, as with Apache,
     // rather than inside the client.
     @Test
@@ -576,6 +683,12 @@ public class AndroidHTTPClientTest {
                 .get("http://api_server.invalid:" + server.socket.getLocalPort() + "/x", null, null));
         assertTrue(String.valueOf(failure), failure instanceof java.net.UnknownHostException);
         assertTrue(server.arrivals.isEmpty());
+
+        // A redirect to such a host is followed to the lookup too.
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: http://api_server.invalid:"
+                + server.socket.getLocalPort() + "/y\r\nContent-Length: 0\r\n"));
+        final Throwable redirected = failure(client.get(server.url("/x"), null, null));
+        assertTrue(String.valueOf(redirected), redirected instanceof java.net.UnknownHostException);
     }
 
     @Test
