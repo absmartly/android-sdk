@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -227,8 +228,10 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final URLStreamHandler handler;
     // How long close() waits for requests in progress; tests shorten it.
     long closeGraceMs = CLOSE_GRACE_MS;
-    // Leased connections in total and per route, guarded by the lock of leases.
+    // Leased connections in total and per route, and the requests waiting for one in arrival
+    // order, all guarded by the lock of leases.
     private final Map<String, Integer> leases = new HashMap<>();
+    private final LinkedList<Waiter> waiters = new LinkedList<>();
     private int totalLeases;
     private final Set<HttpURLConnection> openConnections = new HashSet<>();
     private volatile boolean closed;
@@ -740,39 +743,88 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // Apache leases a pooled connection for each execution, once both the total and the route
-    // limit have room, and gives up after the connection request timeout (none when it is 0); the
-    // failure is not retried. A request waiting for its route takes nothing from the total.
+    // For tests: the connections leased now.
+    int leasedCount() {
+        synchronized (leases) {
+            return totalLeases;
+        }
+    }
+
+    private static final class Waiter {
+        final String route;
+        boolean granted;
+
+        Waiter(String route) {
+            this.route = route;
+        }
+    }
+
+    // Apache's StrictConnPool: a pooled connection is leased for each execution once both the
+    // total and the route limit have room. A request that must wait joins the pending requests,
+    // which a release serves in arrival order, each one that has room; a waiting request takes
+    // nothing from the total. It gives up after the connection request timeout (none when it is
+    // 0); the failure is not retried.
     private void lease(String route) throws InterruptedException, TimeoutException {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs);
         synchronized (leases) {
-            while (true) {
-                final Integer leased = leases.get(route);
-                if (totalLeases < MAX_CONNECTIONS_TOTAL && (leased == null || leased < MAX_CONNECTIONS_PER_ROUTE)) {
-                    leases.put(route, leased == null ? 1 : leased + 1);
-                    totalLeases++;
-                    return;
-                }
-                if (connectionRequestTimeoutMs == 0) {
-                    leases.wait();
-                } else {
-                    final long remainingNs = deadline - System.nanoTime();
-                    if (remainingNs <= 0) {
-                        throw new TimeoutException("Connection request timed out after " + connectionRequestTimeoutMs
-                                + " ms");
+            if (tryLease(route)) {
+                return;
+            }
+            final Waiter waiter = new Waiter(route);
+            waiters.add(waiter);
+            try {
+                while (!waiter.granted) {
+                    if (connectionRequestTimeoutMs == 0) {
+                        leases.wait();
+                    } else {
+                        final long remainingNs = deadline - System.nanoTime();
+                        if (remainingNs <= 0) {
+                            throw new TimeoutException("Connection request timed out after "
+                                    + connectionRequestTimeoutMs + " ms");
+                        }
+                        // Rounded up: wait(0) would wait forever.
+                        leases.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
                     }
-                    // Rounded up: wait(0) would wait forever.
-                    leases.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
                 }
+            } catch (InterruptedException | TimeoutException e) {
+                // A timeout is only thrown while not granted; an interrupt (close()) can arrive
+                // together with a grant, which is then handed on.
+                if (waiter.granted) {
+                    release(route);
+                } else {
+                    waiters.remove(waiter);
+                }
+                throw e;
             }
         }
+    }
+
+    // Under the lock of leases.
+    private boolean tryLease(String route) {
+        final Integer leased = leases.get(route);
+        if (totalLeases >= MAX_CONNECTIONS_TOTAL || (leased != null && leased >= MAX_CONNECTIONS_PER_ROUTE)) {
+            return false;
+        }
+        leases.put(route, leased == null ? 1 : leased + 1);
+        totalLeases++;
+        return true;
     }
 
     private void release(String route) {
         synchronized (leases) {
             leases.put(route, leases.get(route) - 1);
             totalLeases--;
-            leases.notifyAll();
+            // One connection was freed, so at most one waiter can have room: the first in arrival
+            // order whose route has it.
+            for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
+                final Waiter waiter = pending.next();
+                if (tryLease(waiter.route)) {
+                    waiter.granted = true;
+                    pending.remove();
+                    leases.notifyAll();
+                    return;
+                }
+            }
         }
     }
 
