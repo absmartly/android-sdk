@@ -51,13 +51,29 @@ public class ReleaseWorkflowTest {
         return lines.subList(0, end);
     }
 
-    // Neither an "if:" key, at any indentation, on a step or a job, nor continue-on-error, which
-    // could skip a gate or ignore its failure.
+    // An "if" key, quoted or not, at any indentation, on a step or a job.
+    private static boolean isCondition(String line) {
+        final String key = line.trim().replaceFirst("^- ", "").replaceAll("^[\"']if[\"']", "if");
+        return key.startsWith("if:");
+    }
+
+    // Whether the step with this name has a condition or ignores its failure.
+    private static boolean stepIsConditional(List<String> lines, String name) {
+        final int start = firstLine(lines, "- name: " + name);
+        assertTrue("no step " + name, start >= 0);
+        int end = start + 1;
+        while (end < lines.size() && lines.get(end).startsWith("        ")) end++;
+        for (final String line : lines.subList(start, end)) {
+            if (isCondition(line) || line.contains("continue-on-error")) return true;
+        }
+        return false;
+    }
+
+    // Neither an "if" key nor continue-on-error, which could skip a gate or ignore its failure.
     private static void assertUnconditional(String file, List<String> lines) {
         for (final String line : lines) {
-            final String key = line.trim();
-            assertTrue(file + " is conditional: " + line, !key.startsWith("if:") && !key.startsWith("- if:"));
-            assertTrue(file + " ignores a failure: " + line, !key.contains("continue-on-error"));
+            assertTrue(file + " is conditional: " + line, !isCondition(line));
+            assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
         }
     }
 
@@ -65,10 +81,16 @@ public class ReleaseWorkflowTest {
     public void theGatesActionRunsEveryGateUnconditionally() throws IOException {
         final List<String> action = lines(".github/actions/artifact-gates/action.yml");
         assertUnconditional("artifact-gates", action);
-        // Nor does a gate command ignore its own failure.
+        // Each gate is one command whose exit status is the step's: no "||", ";", "&" or "exit",
+        // and no shell option that ignores a failure.
         for (final String line : action) {
-            assertTrue("artifact-gates ignores a failure: " + line, !line.replace(" ", "").contains("||true"));
+            final String key = line.trim();
+            if (!key.startsWith("run:")) continue;
+            final String command = key.substring("run:".length()).trim();
+            assertTrue("artifact-gates ignores a failure: " + line, command.matches("[\\w./:\\- ]+")
+                    && !command.contains("exit"));
         }
+        assertTrue("artifact-gates changes the shell", firstLine(action, "set +e") < 0);
         for (final String gate : GATES) {
             assertTrue("artifact-gates does not run " + gate, firstLine(action, gate) >= 0);
         }
@@ -84,6 +106,9 @@ public class ReleaseWorkflowTest {
         final List<String> publish = lines(".github/workflows/publish.yml");
         final List<String> beforeGates = upToTheGates("publish.yml", publish);
         assertUnconditional("publish.yml", beforeGates);
+        // Nor may the signing or the publication run when a gate failed.
+        assertTrue("publish.yml may sign after a failure", !stepIsConditional(publish, "Import signing key"));
+        assertTrue("publish.yml may publish after a failure", !stepIsConditional(publish, "Publish release"));
         assertTrue("publish.yml imports the signing key before the gates", firstLine(beforeGates, "secrets.") < 0);
         assertTrue("publish.yml imports no signing key", firstLine(publish, "SECRET_FILE_DATA") >= beforeGates.size());
         assertTrue("publish.yml publishes nothing",

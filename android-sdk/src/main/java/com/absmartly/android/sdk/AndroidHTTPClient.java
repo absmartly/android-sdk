@@ -457,6 +457,16 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
             calls.add(call);
         }
+        // As Apache's cancellable: a future the caller cancels gives up its place in the lease
+        // queue or its retry wait at once.
+        call.future.whenComplete(new java.util.function.BiConsumer<Response, Throwable>() {
+            @Override
+            public void accept(Response response, Throwable failure) {
+                if (call.future.isCancelled()) {
+                    call.abandon();
+                }
+            }
+        });
         call.attempt();
         return call.future;
     }
@@ -522,6 +532,10 @@ public final class AndroidHTTPClient implements HTTPClient {
 
         // Runs on an exchange thread once the lease for route is granted.
         void exchange(String route) {
+            if (finished()) {
+                release(route);
+                return;
+            }
             Outcome outcome;
             try {
                 try {
@@ -688,6 +702,20 @@ public final class AndroidHTTPClient implements HTTPClient {
             if (pending != null && pending.cancel(false)) {
                 fail(new CancellationException("Request execution cancelled"));
             }
+        }
+
+        // The caller cancelled the future: the request leaves the lease queue or its retry wait,
+        // and ends.
+        void abandon() {
+            final ScheduledFuture<?> pending;
+            synchronized (this) {
+                pending = retry;
+            }
+            if (pending != null) {
+                pending.cancel(false);
+            }
+            removeWaiter(this);
+            finished();
         }
 
         // The forced close: the request fails at once. Returns its connection, for the caller to
@@ -1009,6 +1037,7 @@ public final class AndroidHTTPClient implements HTTPClient {
     private void lease(String route, Call call) {
         final Waiter waiter;
         boolean refused = false;
+        boolean abandoned = false;
         final Runnable hook = beforeLeaseForTests;
         if (hook != null) {
             hook.run();
@@ -1019,6 +1048,11 @@ public final class AndroidHTTPClient implements HTTPClient {
             if (closed) {
                 waiter = null;
                 refused = true;
+            } else if (call.future.isCancelled()) {
+                // Cancelled since attempt() checked; abandon() takes this lock, so either it
+                // removes the waiter queued here or the cancellation is seen here.
+                waiter = null;
+                abandoned = true;
             } else if (tryLease(route)) {
                 waiter = null;
             } else {
@@ -1031,6 +1065,10 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
         if (refused) {
             call.fail(new CancellationException("Request execution cancelled"));
+            return;
+        }
+        if (abandoned) {
+            call.finished();
             return;
         }
         if (waiter == null) {
@@ -1156,6 +1194,22 @@ public final class AndroidHTTPClient implements HTTPClient {
             // close() shut the executor down.
             release(route);
             call.fail(new CancellationException("Request execution cancelled"));
+        }
+    }
+
+    // A request whose future the caller cancelled leaves the queue without a lease.
+    private void removeWaiter(Call call) {
+        leaseLock.lock();
+        try {
+            for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
+                final Waiter waiter = pending.next();
+                if (waiter.call == call) {
+                    pending.remove();
+                    waiter.stopTimeout();
+                }
+            }
+        } finally {
+            leaseLock.unlock();
         }
     }
 
