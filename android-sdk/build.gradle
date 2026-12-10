@@ -48,7 +48,7 @@ android {
             includeAndroidResources = true
             all {
                 // Read by ReleaseWorkflowTest and PlatformContractTest; a change reruns the tests.
-                inputs.files(rootProject.file('.github/workflows'), file('consumer-proguard-rules.pro'))
+                inputs.files(rootProject.file('.github/workflows'), rootProject.file('.github/actions'), file('consumer-proguard-rules.pro'))
                         .withPropertyName('repositoryFiles')
             }
         }

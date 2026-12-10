@@ -35,24 +35,10 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" "build-tools;36.0.0"
 
-      # The artifact gates of the PR workflow (android-ci.yml), all before any credential is
-      # imported, so a tag publishes only an AAR that CI would accept.
-      - name: Check the vendored cross-SDK scenarios
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -I .github/scripts/check_cross_sdk_scenarios.py
-
-      - name: Run unit tests
-        run: ./gradlew :android-sdk:test --no-daemon --stacktrace
-
-      - name: Run Android lint
-        run: ./gradlew :android-sdk:lint --no-daemon --stacktrace
-
-      - name: Assemble release and check its consumer R8 rules
-        run: ./gradlew :android-sdk:assembleRelease :android-sdk:checkConsumerProguardRules --no-daemon --stacktrace
-
-      - name: Assemble instrumented test APK
-        run: ./gradlew :android-sdk:assembleDebugAndroidTest --no-daemon --stacktrace
+      # The artifact gates of the PR workflow, before any credential is imported, so a tag
+      # publishes only an AAR that CI would accept.
+      - name: Artifact gates
+        uses: ./.github/actions/artifact-gates
 
       # Same secrets as the Java SDK release: SECRET_FILE_DATA is the base64-encoded private key
       # and GPG_PASSWORD its passphrase.
