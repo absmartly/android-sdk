@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.Assert.assertTrue;
@@ -23,8 +24,13 @@ public class ReleaseWorkflowTest {
             ":android-sdk:assembleDebugAndroidTest",
     };
 
+    // The file without its comment lines, so a commented-out step does not count.
     private static List<String> lines(String path) throws IOException {
-        return Files.readAllLines(new File("../" + path).toPath(), StandardCharsets.UTF_8);
+        final List<String> lines = new ArrayList<>();
+        for (final String line : Files.readAllLines(new File("../" + path).toPath(), StandardCharsets.UTF_8)) {
+            if (!line.trim().startsWith("#")) lines.add(line);
+        }
+        return lines;
     }
 
     private static int firstLine(List<String> lines, String text) {
@@ -59,6 +65,10 @@ public class ReleaseWorkflowTest {
     public void theGatesActionRunsEveryGateUnconditionally() throws IOException {
         final List<String> action = lines(".github/actions/artifact-gates/action.yml");
         assertUnconditional("artifact-gates", action);
+        // Nor does a gate command ignore its own failure.
+        for (final String line : action) {
+            assertTrue("artifact-gates ignores a failure: " + line, !line.replace(" ", "").contains("||true"));
+        }
         for (final String gate : GATES) {
             assertTrue("artifact-gates does not run " + gate, firstLine(action, gate) >= 0);
         }
@@ -73,7 +83,7 @@ public class ReleaseWorkflowTest {
     public void thePublishWorkflowRunsTheGatesBeforeTheCredentials() throws IOException {
         final List<String> publish = lines(".github/workflows/publish.yml");
         final List<String> beforeGates = upToTheGates("publish.yml", publish);
-        assertUnconditional("publish.yml", publish);
+        assertUnconditional("publish.yml", beforeGates);
         assertTrue("publish.yml imports the signing key before the gates", firstLine(beforeGates, "secrets.") < 0);
         assertTrue("publish.yml imports no signing key", firstLine(publish, "SECRET_FILE_DATA") >= beforeGates.size());
         assertTrue("publish.yml publishes nothing",

@@ -2291,6 +2291,83 @@ public class AndroidHTTPClientTest {
         }
     }
 
+    // A request is completed once. Its response arrives just before the forced close, which
+    // cancels it while the exchange is on its way to complete it: the cancellation wins, and the
+    // response is dropped rather than completing the future a second time.
+    @Test
+    public void aRequestIsCompletedOnlyOnce() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        http.closeGraceMs = 50;
+        final List<Runnable> completions = Collections.synchronizedList(new ArrayList<Runnable>());
+        http.completionExecutorForTests = new java.util.concurrent.Executor() {
+            @Override
+            public void execute(Runnable completion) {
+                completions.add(completion);
+            }
+        };
+        final java.util.concurrent.CountDownLatch completing = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        // Holds the exchange, the first to complete the request, until close() has cancelled it.
+        http.beforeCompleteForTests = new Runnable() {
+            @Override
+            public void run() {
+                if (first.getAndSet(false)) {
+                    completing.countDown();
+                    // The forced close interrupts this thread; keep holding it until close()
+                    // has returned.
+                    boolean interrupted = false;
+                    while (true) {
+                        try {
+                            closed.await(10, TimeUnit.SECONDS);
+                            break;
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        };
+        final CompletableFuture<HTTPClient.Response> future = http.get("http://a.test/x", null, null);
+        held.awaitOpened(1);
+        held.answers("a.test").release();
+        assertTrue(completing.await(5, TimeUnit.SECONDS));
+        http.close();
+        closed.countDown();
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (http.leasedCount() != 0 && System.nanoTime() < until) {
+            Thread.sleep(5);
+        }
+        Thread.sleep(100);
+        assertEquals(1, completions.size());
+        completions.get(0).run();
+        final Throwable failure = failure(future);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+    }
+
+    // A request whose future the caller cancelled is not sent again, and close() does not wait
+    // for it.
+    @Test
+    public void aRequestCancelledByTheCallerIsNotRetried() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, "").delayed(300));
+        server.replies.add(Reply.of(200, "OK", null, ""));
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(1).setRetryInterval(10));
+        http.closeGraceMs = 30000;
+        final CompletableFuture<HTTPClient.Response> future = http.get(server.url("/x"), null, null);
+        server.next();
+        assertTrue(future.cancel(true));
+        Thread.sleep(800);
+        assertEquals(1, server.arrivals.size());
+        final long start = System.nanoTime();
+        http.close();
+        final long closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue("close() took " + closeMs + " ms", closeMs < 3000);
+    }
+
     // Every lease is given back: more requests than the total limit, one after another, all get a
     // connection.
     @Test

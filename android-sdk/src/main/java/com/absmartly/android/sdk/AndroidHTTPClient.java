@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -250,6 +251,12 @@ public final class AndroidHTTPClient implements HTTPClient {
     // For tests: runs in lease() before it takes leaseLock.
     @Nullable
     volatile Runnable beforeLeaseForTests;
+    // Tests: runs as a request is completed, before the once-only check.
+    @Nullable
+    volatile Runnable beforeCompleteForTests;
+    // Tests: runs the completions instead of the callback executor.
+    @Nullable
+    volatile Executor completionExecutorForTests;
     // Leased connections in total and per route, and the requests waiting for one in arrival
     // order, all guarded by leaseLock.
     private final java.util.concurrent.locks.ReentrantLock leaseLock = new java.util.concurrent.locks.ReentrantLock();
@@ -620,6 +627,10 @@ public final class AndroidHTTPClient implements HTTPClient {
         // callbacks synchronously on the completing thread, so this keeps application callbacks
         // off the lease timer, exchange workers and close().
         void complete(@Nullable final Response response, @Nullable final Throwable failure) {
+            final Runnable hook = beforeCompleteForTests;
+            if (hook != null) {
+                hook.run();
+            }
             if (!completed.compareAndSet(false, true)) {
                 return;
             }
@@ -627,8 +638,9 @@ public final class AndroidHTTPClient implements HTTPClient {
                 calls.remove(this);
                 calls.notifyAll();
             }
+            final Executor forTests = completionExecutorForTests;
             try {
-                completionExecutor.execute(new Runnable() {
+                (forTests != null ? forTests : completionExecutor).execute(new Runnable() {
                     @Override
                     public void run() {
                         if (failure == null) {
@@ -1348,8 +1360,9 @@ public final class AndroidHTTPClient implements HTTPClient {
      * A request waiting for a connection or for a retry is cancelled at once. A request cancelled
      * after the five seconds completes with a {@link CancellationException} even if its response
      * arrives later; its connection is closed on another thread, so close() returns without
-     * waiting for it. Called from a callback of a request's future, close() waits out the five
-     * seconds for that request, which completes only after its callbacks return.
+     * waiting for it. Futures are completed on a thread of their own, so close() does not run
+     * their callbacks and can return before the callbacks of the requests it cancelled have run;
+     * called from such a callback, it does not wait for that request.
      */
     @Override
     public void close() {
