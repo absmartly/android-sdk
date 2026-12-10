@@ -39,13 +39,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Condition;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.HandshakeCompletedEvent;
@@ -76,14 +79,21 @@ import javax.net.ssl.SSLSocketFactory;
  *   Apache the first.</li>
  *   <li>The platform applies the app's cleartext policy to {@code http://} URLs on Android 9
  *   (API 28) and later; Apache does not consult it.</li>
+ *   <li>On Android, requests ask for {@code Connection: close} and are not kept alive. Android's
+ *   connection reads past {@code 100 Continue} only: it returns any other informational response,
+ *   such as {@code 103 Early Hints}, as the response and pools the connection with the final
+ *   response unread, where the next request would read it. On Android such a request fails with
+ *   a {@link ProtocolException} and is not retried; Apache reads past it to the final response.
+ *   The JDK's connection reads past it too, and keeps connections alive.</li>
  *   <li>When a connection drops after a GET was sent and before its response arrives, the
  *   platform may send the GET once more on a new connection before reporting the failure (the JDK
  *   always does; Android does when the connection was a reused one), and the retry loop counts
  *   that as one attempt. Apache does not resend on its own. A PUT or POST is never resent by the
  *   platform.</li>
- *   <li>A response whose Content-Type names an unsupported charset fails at once with that
+ *   <li>A final response whose Content-Type names an unsupported charset fails at once with that
  *   exception. Apache sends the request again up to the retry limit and then never completes
- *   it.</li>
+ *   it. As in Apache, the Content-Type of a response that is retried or redirected is not
+ *   parsed.</li>
  *   <li>A URL whose scheme is not http or https fails with Apache's "Unroutable protocol scheme",
  *   also when it gives a port; Apache then sends the HTTP request to that port.</li>
  *   <li>A host name that is not a valid URI host (an underscore, say) is looked up only when it
@@ -224,7 +234,11 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final long connectionRequestTimeoutMs;
     private final int maxRetries;
     private final long retryIntervalUs;
-    private final ExecutorService executor;
+    // Runs the exchanges, one thread per leased connection, so at most MAX_CONNECTIONS_TOTAL. A
+    // request waiting for a lease, a retry delay or a forced close holds none of these threads.
+    private final ThreadPoolExecutor executor;
+    // Ends lease waits and retry delays on time, and runs the forced close off the closing thread.
+    private final ScheduledExecutorService scheduler;
     @Nullable
     private final URLStreamHandler handler;
     // How long close() waits for requests in progress; tests shorten it.
@@ -235,14 +249,11 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final Map<String, Integer> leases = new HashMap<>();
     private final LinkedList<Waiter> waiters = new LinkedList<>();
     private int totalLeases;
-    // For tests: how often a waiting request woke up.
-    private long waiterWakeUps;
-    private final Set<HttpURLConnection> openConnections = new HashSet<>();
+    // Requests not yet completed, which close() waits for and cancels; guarded by itself.
+    private final Set<Call> calls = new HashSet<>();
     private volatile boolean closed;
-    // Set by the forced close under the lock of openConnections, which a connection checks once
-    // connected: disconnect() does nothing to a connection that has not connected yet.
-    private boolean cancelled;
-    private final Object closeMonitor = new Object();
+    // Set by the forced close, which every request checks before it sends anything.
+    private volatile boolean cancelled;
 
     private AndroidHTTPClient(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler,
             @Nullable SSLSocketFactory sslSocketFactory) {
@@ -254,16 +265,27 @@ public final class AndroidHTTPClient implements HTTPClient {
         this.connectionRequestTimeoutMs = notNegative(config.getConnectionRequestTimeout(), "duration");
         this.maxRetries = config.getMaxRetries();
         this.retryIntervalUs = retryIntervalUs(config.getRetryInterval(), maxRetries);
-        this.executor = Executors.newCachedThreadPool(new ThreadFactory() {
+        // A task is submitted only with a lease, so the threads running exchanges never outnumber
+        // the leases; a thread that has just released its lease may still be finishing when the
+        // lease is handed on, so the pool has no fixed maximum. Idle threads end after a minute.
+        this.executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS,
+                new SynchronousQueue<Runnable>(), threads("absmartly-http-"));
+        final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, threads("absmartly-http-timer-"));
+        timers.setRemoveOnCancelPolicy(true);
+        this.scheduler = timers;
+    }
+
+    private static ThreadFactory threads(final String prefix) {
+        return new ThreadFactory() {
             private final AtomicInteger count = new AtomicInteger();
 
             @Override
             public Thread newThread(@NonNull Runnable runnable) {
-                final Thread thread = new Thread(runnable, "absmartly-http-" + count.incrementAndGet());
+                final Thread thread = new Thread(runnable, prefix + count.incrementAndGet());
                 thread.setDaemon(true);
                 return thread;
             }
-        });
+        };
     }
 
     // As Apache's SSLContexts: TLS from the given provider, or the platform default.
@@ -410,27 +432,30 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private CompletableFuture<Response> execute(final Request request) {
-        final CompletableFuture<Response> future = new CompletableFuture<>();
-        try {
-            // After close() the executor rejects the task, and the request is cancelled below.
-            executor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        future.complete(followRedirects(request));
-                    } catch (Throwable e) {
-                        future.completeExceptionally(closed && !(e instanceof CancellationException)
-                                ? new CancellationException("Request execution cancelled") : e);
-                    }
-                }
-            });
-        } catch (Throwable e) {
-            future.completeExceptionally(closed ? new CancellationException("Request execution cancelled") : e);
+        final Call call = new Call(request);
+        synchronized (calls) {
+            // Under the lock close() takes its snapshot with, so a request is either refused here
+            // or seen by close().
+            if (closed) {
+                call.future.completeExceptionally(new CancellationException("Request execution cancelled"));
+                return call.future;
+            }
+            calls.add(call);
         }
-        return future;
+        call.future.whenComplete(new java.util.function.BiConsumer<Response, Throwable>() {
+            @Override
+            public void accept(Response response, Throwable failure) {
+                synchronized (calls) {
+                    calls.remove(call);
+                    calls.notifyAll();
+                }
+            }
+        });
+        call.attempt();
+        return call.future;
     }
 
-    // Apache's exec chain for one request: AsyncRedirectExec around AsyncHttpRequestRetryExec,
+    // One request through Apache's exec chain: AsyncRedirectExec around AsyncHttpRequestRetryExec,
     // with core-api's DefaultHTTPClientRetryStrategy.
     //
     // Redirects: a redirect with a Location is followed up to 50 times, never in a circle, keeping
@@ -443,62 +468,188 @@ public final class AndroidHTTPClient implements HTTPClient {
     // 5 ms plus an interval that doubles from retryInterval / 2^maxRetries; an I/O failure is
     // retried at once. Apache runs a retry from the start of the chain, so the redirect count and
     // the visited locations start over with the retried request.
-    private Response followRedirects(Request original) throws Exception {
+    //
+    // A request holds a thread only while it has a connection lease: waiting for a lease or for a
+    // retry, it is a queued Waiter or a scheduled task.
+    private final class Call {
+        final CompletableFuture<Response> future = new CompletableFuture<>();
+        final Request original;
+        // The state of the chain, touched by one thread at a time: each step hands it on.
+        Request current;
         int execCount = 1;
+        int redirectCount;
         final Set<URI> redirectLocations = new HashSet<>();
-        Request current = original;
-        int redirectCount = 0;
-        while (true) {
-            checkOpen();
-            final Exchange exchange;
+        // The connection of the exchange in progress, which the forced close disconnects; guarded
+        // by this Call.
+        @Nullable
+        HttpURLConnection connection;
+        // The retry wait in progress, which close() cancels; guarded by this Call.
+        @Nullable
+        ScheduledFuture<?> retry;
+
+        Call(Request original) {
+            this.original = original;
+            this.current = original;
+        }
+
+        // The next attempt: lease a connection for the current request's route, then exchange.
+        void attempt() {
+            if (future.isDone()) {
+                return;
+            }
+            if (closed) {
+                fail(new CancellationException("Request execution cancelled"));
+                return;
+            }
+            final String route;
             try {
-                exchange = executeOnce(current);
-            } catch (MalformedResponseException | UnroutableException | HttpRetryException e) {
-                // Apache does not retry a response it cannot parse (a ParseException) or a request it
-                // cannot route (a ProtocolException). Android throws HttpRetryException when a
-                // response asks it to resend a streamed body, which Apache would have returned
-                // instead of sending the body again.
-                throw e;
-            } catch (IOException e) {
-                if (closed || execCount > maxRetries) {
-                    throw e;
+                route = route(current);
+            } catch (Throwable e) {
+                fail(e);
+                return;
+            }
+            lease(route, this);
+        }
+
+        // Runs on an exchange thread once the lease for route is granted.
+        void exchange(String route) {
+            Outcome outcome;
+            try {
+                try {
+                    outcome = new Outcome(AndroidHTTPClient.this.exchange(current, this), null);
+                } finally {
+                    release(route);
                 }
-                execCount++;
-                redirectCount = 0;
-                redirectLocations.clear();
-                continue;
+            } catch (Throwable e) {
+                outcome = new Outcome(null, e);
             }
-            final int code = exchange.response.getStatusCode();
-            if ((code == 502 || code == 503) && execCount <= maxRetries) {
-                final long delayMs = retryDelayMs(execCount, retryIntervalUs);
-                execCount++;
-                sleep(delayMs);
-                redirectCount = 0;
-                redirectLocations.clear();
-                continue;
+            next(outcome);
+        }
+
+        private void next(Outcome outcome) {
+            if (future.isDone()) {
+                return;
             }
-            final String location = exchange.location;
-            if (location == null || !isRedirect(code)) {
-                return exchange.response;
+            try {
+                if (outcome.failure != null) {
+                    final Throwable e = outcome.failure;
+                    if (e instanceof MalformedResponseException || e instanceof UnroutableException
+                            || e instanceof InformationalResponseException || e instanceof HttpRetryException
+                            || !(e instanceof IOException)
+                            || closed || execCount > maxRetries) {
+                        // Apache does not retry a response it cannot parse (a ParseException) or a
+                        // request it cannot route (a ProtocolException). Android throws
+                        // HttpRetryException when a response asks it to resend a streamed body,
+                        // which Apache would have returned instead of sending the body again.
+                        fail(e);
+                        return;
+                    }
+                    execCount++;
+                    restart();
+                    attempt();
+                    return;
+                }
+                final Exchange exchange = outcome.exchange;
+                final int code = exchange.code;
+                if ((code == 502 || code == 503) && execCount <= maxRetries) {
+                    final long delayMs = retryDelayMs(execCount, retryIntervalUs);
+                    execCount++;
+                    restart();
+                    scheduleRetry(delayMs);
+                    return;
+                }
+                final String location = exchange.location;
+                if (location == null || !isRedirect(code)) {
+                    // Only the response returned to core gets its entity parsed.
+                    future.complete(exchange.response());
+                    return;
+                }
+                if (redirectCount >= MAX_REDIRECTS) {
+                    throw new ProtocolException("Maximum redirects (" + MAX_REDIRECTS + ") exceeded");
+                }
+                redirectCount++;
+                final URI redirectUri = locationUri(current.uri, location);
+                if (redirectLocations.contains(redirectUri)) {
+                    throw new ProtocolException("Circular redirect to '" + redirectUri + "'");
+                }
+                redirectLocations.add(redirectUri);
+                final Authority redirectAuthority = Authority.of(redirectUri);
+                if (redirectAuthority == null || redirectAuthority.host.isEmpty()) {
+                    throw new ProtocolException("Redirect URI does not specify a valid host name: " + redirectUri);
+                }
+                final boolean toGet = ((code == 301 || code == 302) && "POST".equals(current.method))
+                        || (code == 303 && !"GET".equals(current.method) && !"HEAD".equals(current.method));
+                current = toGet
+                        ? new Request("GET", redirectUri, null, null)
+                        : new Request(original.method, redirectUri, original.headers, current.body);
+                attempt();
+            } catch (Throwable e) {
+                fail(e);
             }
-            if (redirectCount >= MAX_REDIRECTS) {
-                throw new ProtocolException("Maximum redirects (" + MAX_REDIRECTS + ") exceeded");
+        }
+
+        // A retry sends the current request again, and its redirects start over.
+        private void restart() {
+            redirectCount = 0;
+            redirectLocations.clear();
+        }
+
+        // A retry wait that close() ends at once, as Apache's close cancels a scheduled retry.
+        private void scheduleRetry(long delayMs) {
+            synchronized (this) {
+                if (closed) {
+                    fail(new CancellationException("Request execution cancelled"));
+                    return;
+                }
+                try {
+                    retry = scheduler.schedule(new Runnable() {
+                        @Override
+                        public void run() {
+                            attempt();
+                        }
+                    }, delayMs, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException e) {
+                    fail(new CancellationException("Request execution cancelled"));
+                }
             }
-            redirectCount++;
-            final URI redirectUri = locationUri(current.uri, location);
-            if (redirectLocations.contains(redirectUri)) {
-                throw new ProtocolException("Circular redirect to '" + redirectUri + "'");
+        }
+
+        void fail(Throwable e) {
+            future.completeExceptionally(closed && !(e instanceof CancellationException)
+                    ? new CancellationException("Request execution cancelled") : e);
+        }
+
+        // close(): a request waiting for a retry is not sent again.
+        void cancelRetry() {
+            final ScheduledFuture<?> pending;
+            synchronized (this) {
+                pending = retry;
             }
-            redirectLocations.add(redirectUri);
-            final Authority redirectAuthority = Authority.of(redirectUri);
-            if (redirectAuthority == null || redirectAuthority.host.isEmpty()) {
-                throw new ProtocolException("Redirect URI does not specify a valid host name: " + redirectUri);
+            if (pending != null && pending.cancel(false)) {
+                fail(new CancellationException("Request execution cancelled"));
             }
-            final boolean toGet = ((code == 301 || code == 302) && "POST".equals(current.method))
-                    || (code == 303 && !"GET".equals(current.method) && !"HEAD".equals(current.method));
-            current = toGet
-                    ? new Request("GET", redirectUri, null, null)
-                    : new Request(original.method, redirectUri, original.headers, current.body);
+        }
+
+        // The forced close: the request fails at once. Returns its connection, for the caller to
+        // close: disconnect() can wait for a read in progress.
+        @Nullable
+        HttpURLConnection cancel() {
+            fail(new CancellationException("Request execution cancelled"));
+            synchronized (this) {
+                return connection;
+            }
+        }
+    }
+
+    private static final class Outcome {
+        @Nullable
+        final Exchange exchange;
+        @Nullable
+        final Throwable failure;
+
+        Outcome(@Nullable Exchange exchange, @Nullable Throwable failure) {
+            this.exchange = exchange;
+            this.failure = failure;
         }
     }
 
@@ -674,30 +825,8 @@ public final class AndroidHTTPClient implements HTTPClient {
         return new URI(out.toString());
     }
 
-    private void checkOpen() {
-        if (closed) {
-            throw new CancellationException("Request execution cancelled");
-        }
-    }
-
-    // A retry wait that close() ends at once, as Apache's close cancels a scheduled retry.
-    private void sleep(long delayMs) throws InterruptedException {
-        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
-        synchronized (closeMonitor) {
-            while (true) {
-                checkOpen();
-                final long remainingNs = deadline - System.nanoTime();
-                if (remainingNs <= 0) {
-                    return;
-                }
-                // Rounded up: wait(0) would wait forever, and a shorter wait would retry early.
-                closeMonitor.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
-            }
-        }
-    }
-
-    private Exchange executeOnce(Request request) throws Exception {
-        // Apache's RoutingSupport and DefaultRoutePlanner.
+    // Apache's RoutingSupport and DefaultRoutePlanner: the route of a request, or why it has none.
+    private static String route(Request request) throws IOException {
         if (request.uri.getRawAuthority() == null) {
             throw new UnroutableException("Target host is not specified");
         }
@@ -724,13 +853,7 @@ public final class AndroidHTTPClient implements HTTPClient {
             throw new java.net.UnknownHostException(authority.host);
         }
         final int port = authority.port != -1 ? authority.port : ("https".equals(scheme) ? 443 : 80);
-        final String route = scheme + "://" + authority.host.toLowerCase(Locale.ROOT) + ":" + port;
-        lease(route);
-        try {
-            return exchange(request);
-        } finally {
-            release(route);
-        }
+        return scheme + "://" + authority.host.toLowerCase(Locale.ROOT) + ":" + port;
     }
 
     private static boolean isPlainHostName(String host) {
@@ -763,22 +886,12 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // For tests: how often a waiting request woke up.
-    long waiterWakeUps() {
-        leaseLock.lock();
-        try {
-            return waiterWakeUps;
-        } finally {
-            leaseLock.unlock();
-        }
-    }
-
-    // For tests: queues a waiter on the http route of host whose deadline has passed and that never
-    // wakes, as a waiting request does between its deadline and its next wake-up.
+    // For tests: queues a waiter on the http route of host whose deadline has passed and whose
+    // timeout has not fired yet.
     void queueExpiredWaiterForTests(String host) {
         leaseLock.lock();
         try {
-            waiters.add(new Waiter("http://" + host + ":80", System.nanoTime() - 1));
+            waiters.add(new Waiter("http://" + host + ":80", null, System.nanoTime() - 1));
         } finally {
             leaseLock.unlock();
         }
@@ -794,65 +907,117 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    private final class Waiter {
+    // For tests: the threads the exchanges run on, idle ones included.
+    int exchangeThreads() {
+        return executor.getPoolSize();
+    }
+
+    private static final class Waiter {
         final String route;
+        // Null only for a test waiter.
+        @Nullable
+        final Call call;
         // System.nanoTime() after which the waiter gives up; Long.MAX_VALUE without a timeout.
         final long deadline;
-        // Signalled when this waiter is granted, so a release wakes only that waiter.
-        final Condition grantedSignal = leaseLock.newCondition();
-        boolean granted;
+        // The task that ends the wait at the deadline; guarded by leaseLock.
+        @Nullable
+        ScheduledFuture<?> timeout;
 
-        Waiter(String route, long deadline) {
+        Waiter(String route, @Nullable Call call, long deadline) {
             this.route = route;
+            this.call = call;
             this.deadline = deadline;
         }
 
         boolean expired() {
             return deadline != Long.MAX_VALUE && System.nanoTime() - deadline >= 0;
         }
+
+        // Under leaseLock.
+        void stopTimeout() {
+            if (timeout != null) {
+                timeout.cancel(false);
+            }
+        }
     }
 
     // Apache's StrictConnPool: a pooled connection is leased for each execution once both the
     // total and the route limit have room. A request that must wait joins the pending requests,
     // which a release serves in arrival order, each one that has room; a waiting request takes
-    // nothing from the total. It gives up after the connection request timeout (none when it is
-    // 0); the failure is not retried.
-    private void lease(String route) throws InterruptedException, TimeoutException {
-        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs);
+    // nothing from the total and holds no thread. It gives up after the connection request timeout
+    // (none when it is 0); the failure is not retried.
+    private void lease(String route, Call call) {
+        final Waiter waiter;
+        boolean refused = false;
         leaseLock.lock();
         try {
-            if (tryLease(route)) {
-                return;
-            }
-            final Waiter waiter = new Waiter(route, connectionRequestTimeoutMs == 0 ? Long.MAX_VALUE : deadline);
-            waiters.add(waiter);
-            try {
-                while (!waiter.granted) {
-                    if (connectionRequestTimeoutMs == 0) {
-                        waiter.grantedSignal.await();
-                    } else {
-                        final long remainingNs = deadline - System.nanoTime();
-                        if (remainingNs <= 0) {
-                            throw new TimeoutException("Connection request timed out after "
-                                    + connectionRequestTimeoutMs + " ms");
-                        }
-                        waiter.grantedSignal.awaitNanos(remainingNs);
-                    }
-                    waiterWakeUps++;
-                }
-            } catch (InterruptedException | TimeoutException e) {
-                // A timeout is only thrown while not granted; an interrupt (close()) can arrive
-                // together with a grant, which is then handed on.
-                if (waiter.granted) {
-                    release(route);
-                } else {
-                    waiters.remove(waiter);
-                }
-                throw e;
+            if (closed) {
+                waiter = null;
+                refused = true;
+            } else if (tryLease(route)) {
+                waiter = null;
+            } else {
+                waiter = new Waiter(route, call, connectionRequestTimeoutMs == 0 ? Long.MAX_VALUE
+                        : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs));
+                waiters.add(waiter);
             }
         } finally {
             leaseLock.unlock();
         }
+        if (refused) {
+            call.fail(new CancellationException("Request execution cancelled"));
+            return;
+        }
+        if (waiter == null) {
+            dispatch(route, call);
+            return;
+        }
+        if (connectionRequestTimeoutMs == 0) {
+            return;
+        }
+        boolean timeoutRejected = false;
+        leaseLock.lock();
+        try {
+            // Not yet granted or dropped: arm the timeout.
+            if (waiters.contains(waiter)) {
+                try {
+                    waiter.timeout = scheduler.schedule(new Runnable() {
+                        @Override
+                        public void run() {
+                            timeOut(waiter);
+                        }
+                    }, connectionRequestTimeoutMs, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException e) {
+                    // close() shut the scheduler down after it dropped the waiters.
+                    waiters.remove(waiter);
+                    timeoutRejected = true;
+                }
+            }
+        } finally {
+            leaseLock.unlock();
+        }
+        if (timeoutRejected) {
+            call.fail(new CancellationException("Request execution cancelled"));
+        }
+    }
+
+    private void timeOut(Waiter waiter) {
+        leaseLock.lock();
+        try {
+            if (!waiters.remove(waiter)) {
+                // Granted or dropped first.
+                return;
+            }
+        } finally {
+            leaseLock.unlock();
+        }
+        if (waiter.call != null) {
+            waiter.call.fail(connectionRequestTimeout());
+        }
+    }
+
+    private TimeoutException connectionRequestTimeout() {
+        return new TimeoutException("Connection request timed out after " + connectionRequestTimeoutMs + " ms");
     }
 
     // Under leaseLock.
@@ -867,45 +1032,104 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private void release(String route) {
+        final List<Waiter> granted = new ArrayList<>();
+        final List<Waiter> expired = new ArrayList<>();
         leaseLock.lock();
         try {
             leases.put(route, leases.get(route) - 1);
             totalLeases--;
-            // One connection was freed, so at most one waiter can have room: the first in arrival
-            // order whose route has it. As in Apache's processPendingRequest, a waiter past its
-            // deadline is dropped, not granted; it times out when it wakes.
-            for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
-                final Waiter waiter = pending.next();
-                if (waiter.expired()) {
-                    pending.remove();
-                    continue;
+            grantWaiters(granted, expired);
+        } finally {
+            leaseLock.unlock();
+        }
+        for (final Waiter waiter : expired) {
+            if (waiter.call != null) {
+                waiter.call.fail(connectionRequestTimeout());
+            }
+        }
+        for (final Waiter waiter : granted) {
+            if (waiter.call != null) {
+                dispatch(waiter.route, waiter.call);
+            } else {
+                release(waiter.route);
+            }
+        }
+    }
+
+    // Under leaseLock. As Apache's processPendingRequests: the waiters in arrival order, each one
+    // whose route has room now gets a connection, and a waiter past its deadline is dropped, not
+    // granted, and times out.
+    private void grantWaiters(List<Waiter> granted, List<Waiter> expired) {
+        for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
+            if (totalLeases >= MAX_CONNECTIONS_TOTAL) {
+                return;
+            }
+            final Waiter waiter = pending.next();
+            if (waiter.expired()) {
+                pending.remove();
+                waiter.stopTimeout();
+                expired.add(waiter);
+            } else if (tryLease(waiter.route)) {
+                pending.remove();
+                waiter.stopTimeout();
+                granted.add(waiter);
+            }
+        }
+    }
+
+    // Runs the exchange of a request that holds a lease for route. Only a shut-down executor
+    // rejects it.
+    private void dispatch(final String route, final Call call) {
+        try {
+            executor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    call.exchange(route);
                 }
-                if (tryLease(waiter.route)) {
-                    waiter.granted = true;
-                    pending.remove();
-                    waiter.grantedSignal.signal();
-                    return;
-                }
+            });
+        } catch (RejectedExecutionException e) {
+            // close() shut the executor down.
+            release(route);
+            call.fail(new CancellationException("Request execution cancelled"));
+        }
+    }
+
+    // close(): the requests waiting for a connection are not sent.
+    private void dropWaiters() {
+        final List<Waiter> dropped;
+        leaseLock.lock();
+        try {
+            dropped = new ArrayList<>(waiters);
+            waiters.clear();
+            for (final Waiter waiter : dropped) {
+                waiter.stopTimeout();
             }
         } finally {
             leaseLock.unlock();
         }
+        for (final Waiter waiter : dropped) {
+            if (waiter.call != null) {
+                waiter.call.fail(new CancellationException("Request execution cancelled"));
+            }
+        }
     }
 
-    private Exchange exchange(Request request) throws IOException {
+    private Exchange exchange(Request request, Call call) throws IOException {
         final URL url = handler != null ? new URL(null, request.uri.toString(), handler) : request.uri.toURL();
         final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        synchronized (openConnections) {
-            // Under the lock close() takes its snapshot with, so a connection is either refused
-            // here or cancelled by close().
+        synchronized (call) {
+            // Under the lock the forced close takes the connection with, so a connection is either
+            // refused here or disconnected by it.
             if (closed) {
                 throw new CancellationException("Request execution cancelled");
             }
-            openConnections.add(connection);
+            call.connection = connection;
         }
+        SSLSocketFactory tls = null;
         try {
             if (connection instanceof HttpsURLConnection) {
-                ((HttpsURLConnection) connection).setSSLSocketFactory(sslSocketFactory);
+                tls = sslSocketFactory;
+                ((HttpsURLConnection) connection).setSSLSocketFactory(tls);
             }
             connection.setRequestMethod(request.method);
             connection.setInstanceFollowRedirects(false);
@@ -918,17 +1142,26 @@ public final class AndroidHTTPClient implements HTTPClient {
             connection.setReadTimeout(0);
             boolean contentType = false;
             boolean acceptEncoding = false;
+            boolean connectionHeader = false;
             if (request.headers != null) {
                 for (final Map.Entry<String, String> header : request.headers.entrySet()) {
                     connection.setRequestProperty(header.getKey(), header.getValue());
                     contentType |= "Content-Type".equalsIgnoreCase(header.getKey());
                     acceptEncoding |= "Accept-Encoding".equalsIgnoreCase(header.getKey());
+                    connectionHeader |= "Connection".equalsIgnoreCase(header.getKey());
                 }
             }
             if (!acceptEncoding) {
                 // Apache asks for no content coding; without this, Android's HttpURLConnection
                 // would ask for gzip.
                 connection.setRequestProperty("Accept-Encoding", "identity");
+            }
+            if (isAndroidStack(connection)) {
+                // Android's connection returns an informational response other than 100 Continue as
+                // the response and pools the connection at once, with the final response unread, for
+                // the next request to read as its own. Never let a caller's Connection header opt
+                // back into that stale-response pool.
+                connection.setRequestProperty("Connection", "close");
             }
             if (request.body != null) {
                 if (!contentType) {
@@ -952,12 +1185,9 @@ public final class AndroidHTTPClient implements HTTPClient {
                     layered.setSoTimeout(0);
                 }
             }
-            synchronized (openConnections) {
-                // Connected after the forced close took its snapshot, which could not disconnect it.
-                // Connected before, it was disconnected and its I/O fails.
-                if (cancelled) {
-                    throw new CancellationException("Request execution cancelled");
-                }
+            if (cancelled) {
+                // Connected after the forced close disconnected what it could; nothing is sent.
+                throw new CancellationException("Request execution cancelled");
             }
             if (request.body != null) {
                 final OutputStream out = connection.getOutputStream();
@@ -978,20 +1208,32 @@ public final class AndroidHTTPClient implements HTTPClient {
             if (code == -1) {
                 throw new MalformedResponseException("Invalid HTTP response", null);
             }
+            if (code >= 100 && code < 200) {
+                // Android's connection reads past 100 Continue only. The final response after any
+                // other informational one cannot be read, and sending the request again could
+                // deliver a body the server already took, so the request fails and is not retried.
+                throw new InformationalResponseException(code);
+            }
             final String location = connection.getHeaderField("Location");
             // Apache gives a 204 or 304 response no entity: no content type and no content.
             final boolean hasEntity = code != 204 && code != 304;
             final byte[] content = hasEntity ? readBody(connection, code) : null;
-            final String mimeType = hasEntity ? mimeType(connection.getHeaderField("Content-Type")) : null;
-            return new Exchange(new DefaultResponse(code, REASON_PHRASES.get(code), mimeType, content), location);
+            // Parsed only if this is the response returned, as Apache discards the entity of a
+            // response it retries or redirects.
+            final String contentTypeHeader = hasEntity ? connection.getHeaderField("Content-Type") : null;
+            return new Exchange(code, location, contentTypeHeader, content);
         } finally {
             // A connection the JDK opened inside getResponseCode() to resend a GET may have set it.
             HandshakeTimeoutSocketFactory.LAYERED.remove();
-            synchronized (openConnections) {
-                openConnections.remove(connection);
+            synchronized (call) {
+                call.connection = null;
             }
             connection.disconnect();
         }
+    }
+
+    private static boolean isAndroidStack(HttpURLConnection connection) {
+        return connection.getClass().getName().startsWith("com.android.okhttp.");
     }
 
     private static byte[] readBody(HttpURLConnection connection, int code) throws IOException {
@@ -1052,38 +1294,77 @@ public final class AndroidHTTPClient implements HTTPClient {
     /**
      * Stops new requests, which then complete with a {@link CancellationException}, and waits up
      * to five seconds for requests in progress before cancelling them, as Apache's graceful close.
+     * A request waiting for a connection or for a retry is cancelled at once. A request cancelled
+     * after the five seconds completes with a {@link CancellationException} even if its response
+     * arrives later; its connection is closed on another thread, so close() returns without
+     * waiting for it.
      */
     @Override
     public void close() {
-        synchronized (closeMonitor) {
+        final List<Call> pending;
+        synchronized (calls) {
             closed = true;
-            closeMonitor.notifyAll();
+            pending = new ArrayList<>(calls);
         }
-        executor.shutdown();
+        dropWaiters();
+        for (final Call call : pending) {
+            call.cancelRetry();
+        }
+        boolean done;
         try {
-            if (!executor.awaitTermination(closeGraceMs, TimeUnit.MILLISECONDS)) {
-                cancelInProgress();
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(closeGraceMs);
+            synchronized (calls) {
+                while (!calls.isEmpty()) {
+                    final long remainingNs = deadline - System.nanoTime();
+                    if (remainingNs <= 0) {
+                        break;
+                    }
+                    // Rounded up: wait(0) would wait forever.
+                    calls.wait(TimeUnit.NANOSECONDS.toMillis(remainingNs) + 1);
+                }
+                done = calls.isEmpty();
             }
         } catch (InterruptedException e) {
-            cancelInProgress();
+            done = false;
             Thread.currentThread().interrupt();
         }
+        if (!done) {
+            cancelInProgress();
+        }
+        executor.shutdown();
+        scheduler.shutdownNow();
     }
 
-    // A blocked socket read ignores interrupts, so the connections are closed as well.
+    // A blocked socket read ignores interrupts, so the connections are closed as well, and
+    // disconnect() can wait for that read, so it runs on a thread of its own.
     private void cancelInProgress() {
         // Before the interrupts, so that a connect() they end early already sees it.
-        synchronized (openConnections) {
-            cancelled = true;
-        }
+        cancelled = true;
         executor.shutdownNow();
-        final List<HttpURLConnection> connections;
-        synchronized (openConnections) {
-            connections = new ArrayList<>(openConnections);
+        final List<Call> left;
+        synchronized (calls) {
+            left = new ArrayList<>(calls);
         }
-        for (final HttpURLConnection connection : connections) {
-            connection.disconnect();
+        final List<HttpURLConnection> connections = new ArrayList<>();
+        for (final Call call : left) {
+            final HttpURLConnection connection = call.cancel();
+            if (connection != null) {
+                connections.add(connection);
+            }
         }
+        if (connections.isEmpty()) {
+            return;
+        }
+        final Thread disconnect = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (final HttpURLConnection connection : connections) {
+                    connection.disconnect();
+                }
+            }
+        }, "absmartly-http-close");
+        disconnect.setDaemon(true);
+        disconnect.start();
     }
 
     // Bounds the TLS handshake by the connect timeout, as Apache's SSLIOSession does, without
@@ -1177,6 +1458,14 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
+    // An informational (1xx) response Android's connection returned as the response, with the final
+    // response unread; not retried.
+    private static final class InformationalResponseException extends ProtocolException {
+        InformationalResponseException(int code) {
+            super("Informational response " + code + " without a final response");
+        }
+    }
+
     // A request with no host or with a scheme other than http and https, which is not retried.
     private static final class UnroutableException extends ProtocolException {
         UnroutableException(String message) {
@@ -1209,12 +1498,24 @@ public final class AndroidHTTPClient implements HTTPClient {
     }
 
     private static final class Exchange {
-        final Response response;
+        final int code;
+        @Nullable
         final String location;
+        @Nullable
+        final String contentType;
+        @Nullable
+        final byte[] content;
 
-        Exchange(Response response, @Nullable String location) {
-            this.response = response;
+        Exchange(int code, @Nullable String location, @Nullable String contentType, @Nullable byte[] content) {
+            this.code = code;
             this.location = location;
+            this.contentType = contentType;
+            this.content = content;
+        }
+
+        // A Content-Type with a charset Charset.forName rejects fails the request here.
+        Response response() {
+            return new DefaultResponse(code, REASON_PHRASES.get(code), mimeType(contentType), content);
         }
     }
 

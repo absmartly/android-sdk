@@ -46,6 +46,11 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+            all {
+                // Read by ReleaseWorkflowTest and PlatformContractTest; a change reruns the tests.
+                inputs.files(rootProject.file('.github/workflows'), file('consumer-proguard-rules.pro'))
+                        .withPropertyName('repositoryFiles')
+            }
         }
     }
     publishing {

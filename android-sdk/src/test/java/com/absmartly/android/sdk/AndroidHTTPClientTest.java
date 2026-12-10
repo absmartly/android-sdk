@@ -1023,6 +1023,35 @@ public class AndroidHTTPClientTest {
         assertTrue(String.valueOf(failure), failure instanceof java.nio.charset.UnsupportedCharsetException);
     }
 
+    // Apache reads past an informational response to the final one; so does the JDK's connection.
+    @Test
+    public void anEarlyHintsResponseIsFollowedByTheFinalResponse() throws Exception {
+        server.replies.add(Reply.raw("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+                + "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create())
+                .put(server.url("/x"), null, null, "{}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(200, response.getStatusCode());
+        assertEquals("text/plain", response.getContentType());
+        assertEquals(1, server.arrivals.size());
+    }
+
+    // Apache discards the entity of a response it retries or redirects without parsing its
+    // Content-Type, so an unsupported charset there does not stop the follow-up request.
+    @Test
+    public void anUnsupportedCharsetOnARetriedOrRedirectedResponseIsIgnored() throws Exception {
+        server.replies.add(Reply.of(503, "Busy", "text/plain; charset=no-such-charset", "busy"));
+        server.replies.add(Reply.raw("HTTP/1.1 302 Found\r\nLocation: /moved\r\n"
+                + "Content-Type: text/html; charset=no-such-charset\r\nContent-Length: 0\r\n"));
+        server.replies.add(Reply.of(200, "OK", "application/json; charset=utf-8", "{}"));
+        final HTTPClient.Response response = await(client(DefaultHTTPClientConfig.create().setRetryInterval(20))
+                .get(server.url("/x"), null, null));
+        assertEquals(200, response.getStatusCode());
+        assertEquals("application/json", response.getContentType());
+        assertEquals("/x", server.next().target);
+        assertEquals("/x", server.next().target);
+        assertEquals("/moved", server.next().target);
+    }
+
     @Test
     public void theMimeTypeIsReturnedAsSent() {
         assertEquals("application/JSON", AndroidHTTPClient.mimeType("application/JSON; charset=utf-8"));
@@ -1134,7 +1163,7 @@ public class AndroidHTTPClientTest {
         return keys;
     }
 
-    private static ServerSocket tlsServer() throws Exception {
+    static ServerSocket tlsServer() throws Exception {
         final javax.net.ssl.KeyManagerFactory keyManagers = javax.net.ssl.KeyManagerFactory.getInstance(
                 javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
         keyManagers.init(testKeyStore(), testPassword());
@@ -1198,7 +1227,7 @@ public class AndroidHTTPClientTest {
     }
 
     // A provider whose TLS context trusts the test certificate.
-    private static Provider trustingProvider() throws Exception {
+    static Provider trustingProvider() throws Exception {
         final javax.net.ssl.TrustManagerFactory trustManagers = javax.net.ssl.TrustManagerFactory.getInstance(
                 javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
         trustManagers.init(testKeyStore());
@@ -1476,6 +1505,56 @@ public class AndroidHTTPClientTest {
         final Throwable failure = failure(future);
         assertTrue(String.valueOf(failure), failure instanceof CancellationException);
         assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3000);
+    }
+
+    // A response whose headers and first body byte arrived, and whose body then stalls: the JDK's
+    // disconnect() waits for that read, so the forced close neither waits for it nor reports the
+    // response that arrives afterwards.
+    @Test
+    public void aForcedCloseDuringABodyReadReturnsOnTimeAndCancelsTheRequest() throws Exception {
+        final ServerSocket stalling = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        final java.util.concurrent.CountDownLatch firstByte = new java.util.concurrent.CountDownLatch(1);
+        final Thread serverThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (Socket socket = stalling.accept()) {
+                    final InputStream in = socket.getInputStream();
+                    String line;
+                    while ((line = Server.readLine(in)) != null && !line.isEmpty()) {
+                    }
+                    final OutputStream out = socket.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    firstByte.countDown();
+                    Thread.sleep(3000);
+                    out.write("123456789".getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        serverThread.setDaemon(true);
+        serverThread.start();
+        try {
+            final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(0));
+            http.closeGraceMs = 200;
+            final CompletableFuture<HTTPClient.Response> future =
+                    http.get("http://127.0.0.1:" + stalling.getLocalPort() + "/x", null, null);
+            assertTrue(firstByte.await(5, TimeUnit.SECONDS));
+            Thread.sleep(100);
+            final long start = System.nanoTime();
+            http.close();
+            final long closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue("close() took " + closeMs + " ms", closeMs < 1500);
+            final Throwable failure = failure(future);
+            assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+            // The response that completes later does not turn the request into a success.
+            serverThread.join(5000);
+            Thread.sleep(200);
+            assertTrue(future.isCompletedExceptionally());
+        } finally {
+            stalling.close();
+        }
     }
 
     // As Apache's close cancels a scheduled retry, close() ends a retry wait at once instead of
@@ -2002,27 +2081,74 @@ public class AndroidHTTPClientTest {
         assertEquals(204, await(http.get("http://a.test/after", null, null)).getStatusCode());
     }
 
-    // A released connection wakes only the request it is granted to, so a hand-off costs the same
-    // however many requests wait.
+    // A request waiting for a connection holds no thread: 200 requests queued behind a busy route
+    // add no exchange threads to the 20 that hold its connections, as Apache's pool keeps pending
+    // leases in a queue. A release still hands the connection to the next waiter in order.
     @Test
-    public void aReleaseWakesOnlyTheGrantedWaiter() throws Exception {
+    public void waitingRequestsHoldNoThread() throws Exception {
         final HeldConnections held = new HeldConnections();
         final AndroidHTTPClient http = heldClient(held, 0);
+        final int threadsBefore = Thread.activeCount();
         final List<CompletableFuture<HTTPClient.Response>> requests = new ArrayList<>();
-        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 50; ++i) {
-            requests.add(http.get("http://a.test/x", null, null));
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + AndroidHTTPClient.MAX_CONNECTIONS_TOTAL; ++i) {
+            requests.add(http.get("http://a.test/x" + i, null, null));
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
-        awaitWaiting(http, 50);
-        final long before = http.waiterWakeUps();
+        awaitWaiting(http, AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
+        assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, http.exchangeThreads());
+        assertTrue("threads grew by " + (Thread.activeCount() - threadsBefore),
+                Thread.activeCount() - threadsBefore <= AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 2);
         held.answers("a.test").release(5);
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 5);
-        awaitWaiting(http, 45);
-        assertEquals(5, http.waiterWakeUps() - before);
-        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 45);
+        awaitWaiting(http, AndroidHTTPClient.MAX_CONNECTIONS_TOTAL - 5);
+        // The first five waiters got the five connections (their exchanges run on five threads, so
+        // they open in any order; waitingRequestsAreServedInArrivalOrder pins the order).
+        final java.util.Set<String> served = new java.util.HashSet<>(held.opened.subList(
+                AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 5));
+        final java.util.Set<String> expected = new java.util.HashSet<>();
+        for (int i = 0; i < 5; ++i) {
+            expected.add("a.test/x" + (AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + i));
+        }
+        assertEquals(expected, served);
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL + AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
         for (final CompletableFuture<HTTPClient.Response> request : requests) {
             assertEquals(204, await(request).getStatusCode());
         }
+        assertTrue(http.exchangeThreads() <= AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
+        assertEquals(0, http.leasedCount());
+    }
+
+    // close() cancels the requests waiting for a connection at once instead of waiting out the
+    // grace period for them.
+    @Test
+    public void closeCancelsTheWaitingRequestsAtOnce() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        http.closeGraceMs = 30000;
+        final List<CompletableFuture<HTTPClient.Response>> busy = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            busy.add(http.get("http://a.test/busy", null, null));
+        }
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        final CompletableFuture<HTTPClient.Response> waiting = http.get("http://a.test/waiting", null, null);
+        awaitWaiting(http, 1);
+        final Thread closer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                http.close();
+            }
+        });
+        closer.start();
+        final Throwable failure = failure(waiting);
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        // The busy requests finish within the grace period, and close() returns.
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        for (final CompletableFuture<HTTPClient.Response> request : busy) {
+            assertEquals(204, await(request).getStatusCode());
+        }
+        closer.join(10000);
+        assertFalse(closer.isAlive());
+        assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, held.opened.size());
     }
 
     // Every lease is given back: more requests than the total limit, one after another, all get a

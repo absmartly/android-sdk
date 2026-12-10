@@ -19,14 +19,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * The switchback known issue in the CHANGELOG, through ABSmartlyAndroid: the cluster is read once
- * per period, at the first read, a peek included. A cluster attribute changed after a peek and
- * before the first exposing read is published with an exposure that carries the earlier cluster's
- * variant. core-api 1.10.0 and the JavaScript SDK 1.14 behave this way; when the core fixes it,
- * this test fails and the known issue is dropped with the dependency bump.
+ * The switchback caller constraint in the README and CHANGELOG, through ABSmartlyAndroid: within a
+ * period the variant is chosen from the cluster attribute at the first read, a peek included, and
+ * kept. Changing the attribute later in the period is not supported; the SDK keeps the variant it
+ * chose. core-api 1.10.0 and the JavaScript SDK 1.14 work this way.
  */
 @RunWith(RobolectricTestRunner.class)
-public class SwitchbackKnownIssueTest {
+public class SwitchbackClusterConstraintTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     // From scenario 422: city 'once-a-2' draws variant 2 and 'once-b-18' draws variant 1 in the
@@ -50,7 +49,7 @@ public class SwitchbackKnownIssueTest {
     }
 
     private static JsonNode scenario422() throws IOException {
-        try (InputStream in = SwitchbackKnownIssueTest.class.getClassLoader()
+        try (InputStream in = SwitchbackClusterConstraintTest.class.getClassLoader()
                 .getResourceAsStream("cross-sdk/switchback_scenarios.json")) {
             for (final JsonNode scenario : MAPPER.readTree(in).get("scenarios")) {
                 if (scenario.get("name").asText().startsWith("422 ")) {
