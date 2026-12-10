@@ -39,6 +39,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -48,6 +50,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -234,9 +237,10 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final long connectionRequestTimeoutMs;
     private final int maxRetries;
     private final long retryIntervalUs;
-    // Runs the exchanges, one thread per leased connection, so at most MAX_CONNECTIONS_TOTAL. A
-    // request waiting for a lease, a retry delay or a forced close holds none of these threads.
+    // Runs the exchanges, one thread per leased connection. Application completion callbacks do
+    // not run on these threads, the lease timer or the close thread.
     private final ThreadPoolExecutor executor;
+    private final ExecutorService completionExecutor;
     // Ends lease waits and retry delays on time, and runs the forced close off the closing thread.
     private final ScheduledExecutorService scheduler;
     @Nullable
@@ -273,6 +277,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         // lease is handed on, so the pool has no fixed maximum. Idle threads end after a minute.
         this.executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS,
                 new SynchronousQueue<Runnable>(), threads("absmartly-http-"));
+        this.completionExecutor = Executors.newCachedThreadPool(threads("absmartly-http-callback-"));
         final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, threads("absmartly-http-timer-"));
         timers.setRemoveOnCancelPolicy(true);
         this.scheduler = timers;
@@ -445,15 +450,6 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
             calls.add(call);
         }
-        call.future.whenComplete(new java.util.function.BiConsumer<Response, Throwable>() {
-            @Override
-            public void accept(Response response, Throwable failure) {
-                synchronized (calls) {
-                    calls.remove(call);
-                    calls.notifyAll();
-                }
-            }
-        });
         call.attempt();
         return call.future;
     }
@@ -476,6 +472,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     // retry, it is a queued Waiter or a scheduled task.
     private final class Call {
         final CompletableFuture<Response> future = new CompletableFuture<>();
+        // Set once by the first completion; a later one (a response racing the forced close) is
+        // dropped, since the futures are completed asynchronously and in no guaranteed order.
+        final AtomicBoolean completed = new AtomicBoolean();
         final Request original;
         // The state of the chain, touched by one thread at a time: each step hands it on.
         Request current;
@@ -497,7 +496,7 @@ public final class AndroidHTTPClient implements HTTPClient {
 
         // The next attempt: lease a connection for the current request's route, then exchange.
         void attempt() {
-            if (future.isDone()) {
+            if (finished()) {
                 return;
             }
             if (closed) {
@@ -530,7 +529,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
 
         private void next(Outcome outcome) {
-            if (future.isDone()) {
+            if (finished()) {
                 return;
             }
             try {
@@ -564,7 +563,7 @@ public final class AndroidHTTPClient implements HTTPClient {
                 final String location = exchange.location;
                 if (location == null || !isRedirect(code)) {
                     // Only the response returned to core gets its entity parsed.
-                    future.complete(exchange.response());
+                    complete(exchange.response(), null);
                     return;
                 }
                 if (redirectCount >= MAX_REDIRECTS) {
@@ -617,9 +616,55 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
         }
 
+        // Complete the public future on a separate executor. CompletableFuture invokes dependent
+        // callbacks synchronously on the completing thread, so this keeps application callbacks
+        // off the lease timer, exchange workers and close().
+        void complete(@Nullable final Response response, @Nullable final Throwable failure) {
+            if (!completed.compareAndSet(false, true)) {
+                return;
+            }
+            synchronized (calls) {
+                calls.remove(this);
+                calls.notifyAll();
+            }
+            try {
+                completionExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (failure == null) {
+                            future.complete(response);
+                        } else {
+                            future.completeExceptionally(failure);
+                        }
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                // The callback executor is shut down only after close() has completed every call.
+                if (failure == null) {
+                    future.complete(response);
+                } else {
+                    future.completeExceptionally(failure);
+                }
+            }
+        }
+
+        // Whether the call is over: completed, or its future cancelled by the caller, which ends
+        // the call here rather than leaving it to hold close() until its grace period.
+        boolean finished() {
+            if (completed.get()) {
+                return true;
+            }
+            if (future.isDone()) {
+                complete(null, new CancellationException("Request execution cancelled"));
+                return true;
+            }
+            return false;
+        }
+
         void fail(Throwable e) {
-            future.completeExceptionally(closed && !(e instanceof CancellationException)
-                    ? new CancellationException("Request execution cancelled") : e);
+            final Throwable failure = closed && !(e instanceof CancellationException)
+                    ? new CancellationException("Request execution cancelled") : e;
+            complete(null, failure);
         }
 
         // close(): a request waiting for a retry is not sent again.
@@ -1340,6 +1385,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
         executor.shutdown();
         scheduler.shutdownNow();
+        completionExecutor.shutdown();
     }
 
     // A blocked socket read ignores interrupts, so the connections are closed as well, and

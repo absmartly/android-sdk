@@ -2216,6 +2216,81 @@ public class AndroidHTTPClientTest {
         assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, held.opened.size());
     }
 
+    // Holds the completing thread in a callback until released, as an application callback might.
+    private static CompletableFuture<HTTPClient.Response> blockingCallback(CompletableFuture<HTTPClient.Response> future,
+            final java.util.concurrent.CountDownLatch entered, final java.util.concurrent.CountDownLatch release) {
+        future.whenComplete(new java.util.function.BiConsumer<HTTPClient.Response, Throwable>() {
+            @Override
+            public void accept(HTTPClient.Response response, Throwable failure) {
+                entered.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        });
+        return future;
+    }
+
+    // An application callback that blocks does not hold close(): the callbacks do not run on the
+    // closing thread, so the other waiting request is cancelled and close() returns on time.
+    @Test
+    public void aBlockingCallbackDoesNotHoldClose() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        http.closeGraceMs = 200;
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+                http.get("http://a.test/busy", null, null);
+            }
+            held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+            blockingCallback(http.get("http://a.test/first", null, null), entered, release);
+            awaitWaiting(http, 1);
+            final CompletableFuture<HTTPClient.Response> second = http.get("http://a.test/second", null, null);
+            awaitWaiting(http, 2);
+            final long start = System.nanoTime();
+            http.close();
+            final long closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue("close() took " + closeMs + " ms", closeMs < 3000);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            final Throwable failure = failure(second);
+            assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    // An application callback that blocks on a lease timeout does not hold the timer: the next
+    // request's lease timeout still ends on time.
+    @Test
+    public void aBlockingCallbackDoesNotHoldTheLeaseTimer() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 100);
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+                http.get("http://a.test/busy", null, null);
+            }
+            held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+            final CompletableFuture<HTTPClient.Response> first =
+                    blockingCallback(http.get("http://a.test/first", null, null), entered, release);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(first.isCompletedExceptionally());
+            final long start = System.nanoTime();
+            final CompletableFuture<HTTPClient.Response> second = http.get("http://a.test/second", null, null);
+            final Throwable failure = failure(second);
+            final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(String.valueOf(failure), failure instanceof TimeoutException);
+            assertTrue("the lease timeout took " + waitedMs + " ms", waitedMs < 3000);
+        } finally {
+            release.countDown();
+            held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        }
+    }
+
     // Every lease is given back: more requests than the total limit, one after another, all get a
     // connection.
     @Test
