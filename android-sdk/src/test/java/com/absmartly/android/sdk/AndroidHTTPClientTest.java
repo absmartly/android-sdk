@@ -2118,6 +2118,71 @@ public class AndroidHTTPClientTest {
         assertEquals(0, http.leasedCount());
     }
 
+    // A request that passed its closed check just before close() dropped the waiters is refused
+    // when it reaches the lease, rather than queued where nothing would cancel it and close() would
+    // wait out the grace period.
+    @Test
+    public void aRequestReachingTheLeaseAfterCloseDroppedTheWaitersIsRefused() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        http.closeGraceMs = 30000;
+        final List<CompletableFuture<HTTPClient.Response>> busy = new ArrayList<>();
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            busy.add(http.get("http://a.test/busy", null, null));
+        }
+        held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        final java.util.concurrent.CountDownLatch atLease = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch proceed = new java.util.concurrent.CountDownLatch(1);
+        http.beforeLeaseForTests = new Runnable() {
+            @Override
+            public void run() {
+                atLease.countDown();
+                try {
+                    proceed.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        final java.util.concurrent.atomic.AtomicReference<CompletableFuture<HTTPClient.Response>> late =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final Thread requester = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                late.set(http.get("http://a.test/late", null, null));
+            }
+        });
+        requester.start();
+        assertTrue(atLease.await(5, TimeUnit.SECONDS));
+        http.beforeLeaseForTests = null;
+        final Thread closer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                http.close();
+            }
+        });
+        closer.start();
+        // close() has dropped the waiters once it waits for the busy requests.
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (closer.getState() != Thread.State.TIMED_WAITING) {
+            assertTrue("close() did not start waiting", System.nanoTime() < until);
+            Thread.sleep(5);
+        }
+        proceed.countDown();
+        requester.join(5000);
+        final Throwable failure = failure(late.get());
+        assertTrue(String.valueOf(failure), failure instanceof CancellationException);
+        assertEquals(0, http.waitingCount());
+        held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
+        for (final CompletableFuture<HTTPClient.Response> request : busy) {
+            assertEquals(204, await(request).getStatusCode());
+        }
+        closer.join(10000);
+        assertFalse(closer.isAlive());
+        assertEquals(0, http.leasedCount());
+        assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE, held.opened.size());
+    }
+
     // close() cancels the requests waiting for a connection at once instead of waiting out the
     // grace period for them.
     @Test

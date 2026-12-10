@@ -243,6 +243,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final URLStreamHandler handler;
     // How long close() waits for requests in progress; tests shorten it.
     long closeGraceMs = CLOSE_GRACE_MS;
+    // For tests: runs in lease() before it takes leaseLock.
+    @Nullable
+    volatile Runnable beforeLeaseForTests;
     // Leased connections in total and per route, and the requests waiting for one in arrival
     // order, all guarded by leaseLock.
     private final java.util.concurrent.locks.ReentrantLock leaseLock = new java.util.concurrent.locks.ReentrantLock();
@@ -949,6 +952,11 @@ public final class AndroidHTTPClient implements HTTPClient {
     private void lease(String route, Call call) {
         final Waiter waiter;
         boolean refused = false;
+        final Runnable hook = beforeLeaseForTests;
+        if (hook != null) {
+            hook.run();
+        }
+        // close() may have dropped the waiters since attempt() checked: refuse under the lock.
         leaseLock.lock();
         try {
             if (closed) {
@@ -1142,13 +1150,11 @@ public final class AndroidHTTPClient implements HTTPClient {
             connection.setReadTimeout(0);
             boolean contentType = false;
             boolean acceptEncoding = false;
-            boolean connectionHeader = false;
             if (request.headers != null) {
                 for (final Map.Entry<String, String> header : request.headers.entrySet()) {
                     connection.setRequestProperty(header.getKey(), header.getValue());
                     contentType |= "Content-Type".equalsIgnoreCase(header.getKey());
                     acceptEncoding |= "Accept-Encoding".equalsIgnoreCase(header.getKey());
-                    connectionHeader |= "Connection".equalsIgnoreCase(header.getKey());
                 }
             }
             if (!acceptEncoding) {
@@ -1297,7 +1303,8 @@ public final class AndroidHTTPClient implements HTTPClient {
      * A request waiting for a connection or for a retry is cancelled at once. A request cancelled
      * after the five seconds completes with a {@link CancellationException} even if its response
      * arrives later; its connection is closed on another thread, so close() returns without
-     * waiting for it.
+     * waiting for it. Called from a callback of a request's future, close() waits out the five
+     * seconds for that request, which completes only after its callbacks return.
      */
     @Override
     public void close() {

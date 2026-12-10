@@ -219,6 +219,13 @@ public class AndroidStackHTTPClientTest {
     private static void serveEarlyHints(final java.net.ServerSocket server,
             final java.util.concurrent.atomic.AtomicInteger connections,
             final java.util.concurrent.atomic.AtomicInteger requests) {
+        serveEarlyHints(server, connections, requests,
+                java.util.Collections.synchronizedList(new java.util.ArrayList<String>()));
+    }
+
+    private static void serveEarlyHints(final java.net.ServerSocket server,
+            final java.util.concurrent.atomic.AtomicInteger connections,
+            final java.util.concurrent.atomic.AtomicInteger requests, final java.util.List<String> connectionHeaders) {
         final Thread acceptor = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -245,6 +252,9 @@ public class AndroidStackHTTPClientTest {
                                     boolean close = false;
                                     int length = 0;
                                     while ((line = AndroidHTTPClientTest.Server.readLine(in)) != null && !line.isEmpty()) {
+                                        if (line.toLowerCase(java.util.Locale.ROOT).startsWith("connection:")) {
+                                            connectionHeaders.add(line.toLowerCase(java.util.Locale.ROOT));
+                                        }
                                         close |= line.equalsIgnoreCase("Connection: close");
                                         if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
                                             length = Integer.parseInt(line.substring(15).trim());
@@ -282,15 +292,20 @@ public class AndroidStackHTTPClientTest {
     // again: the server may have taken its body. The request fails with a ProtocolException, and no
     // later request reads the 200 left behind it.
     private void anEarlyHintsResponseFailsTheRequest(AndroidHTTPClient http, String url) throws Exception {
+        anEarlyHintsResponseFailsTheRequest(http, url, null);
+    }
+
+    private void anEarlyHintsResponseFailsTheRequest(AndroidHTTPClient http, String url,
+            Map<String, String> headers) throws Exception {
         try {
-            await(http.put(url, null, null, "{}".getBytes(StandardCharsets.UTF_8)));
+            await(http.put(url, null, headers, "{}".getBytes(StandardCharsets.UTF_8)));
             org.junit.Assert.fail("the 103 was returned as the response");
         } catch (java.util.concurrent.ExecutionException e) {
             org.junit.Assert.assertTrue(String.valueOf(e.getCause()), e.getCause() instanceof java.net.ProtocolException);
             assertEquals("Informational response 103 without a final response", e.getCause().getMessage());
         }
         for (int i = 0; i < 2; i++) {
-            final HTTPClient.Response response = await(http.get(url, null, null));
+            final HTTPClient.Response response = await(http.get(url, null, headers));
             assertEquals(200, response.getStatusCode());
             assertArrayEquals(("c" + (i + 2) + "r0").getBytes(StandardCharsets.UTF_8), response.getContent());
         }
@@ -304,6 +319,26 @@ public class AndroidStackHTTPClientTest {
         try {
             anEarlyHintsResponseFailsTheRequest(client, "http://127.0.0.1:" + hints.getLocalPort() + "/x");
             assertEquals(3, requests.get());
+        } finally {
+            hints.close();
+        }
+    }
+
+    // A caller's own Connection header cannot keep a connection alive on Android, where the next
+    // request could read the response a 103 left behind.
+    @Test
+    public void aCallerConnectionHeaderDoesNotKeepAlive() throws Exception {
+        final java.net.ServerSocket hints = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+        final java.util.List<String> connectionHeaders =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        serveEarlyHints(hints, new java.util.concurrent.atomic.AtomicInteger(),
+                new java.util.concurrent.atomic.AtomicInteger(), connectionHeaders);
+        final Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Connection", "keep-alive");
+        try {
+            anEarlyHintsResponseFailsTheRequest(client, "http://127.0.0.1:" + hints.getLocalPort() + "/x", headers);
+            assertEquals(java.util.Arrays.asList("connection: close", "connection: close", "connection: close"),
+                    connectionHeaders);
         } finally {
             hints.close();
         }
