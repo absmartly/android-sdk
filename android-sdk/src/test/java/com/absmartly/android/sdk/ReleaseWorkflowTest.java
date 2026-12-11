@@ -1,5 +1,7 @@
 package com.absmartly.android.sdk;
 
+import androidx.annotation.Nullable;
+
 import org.junit.Test;
 import org.yaml.snakeyaml.Yaml;
 
@@ -15,6 +17,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -149,14 +152,21 @@ public class ReleaseWorkflowTest {
         final String setVersion = steps.get(versions).get("run").toString();
         assertTrue("publish.yml does not take VERSION_NAME from the tag: " + setVersion,
                 setVersion.contains("${GITHUB_REF_NAME#v}") && setVersion.contains("VERSION_NAME=$version"));
-        // A release tag exports its version; any other tag fails the step and exports nothing.
-        for (final String tag : new String[] {"v1.0.0", "v1.0.0-rc.1", "v10.20.30"}) {
-            assertEquals("publish.yml rejects the tag " + tag, "0 " + tag.substring(1), releaseVersion(setVersion, tag));
+        // A SemVer 2.0 release tag (no build metadata, no SNAPSHOT) exports its version; any other
+        // tag fails the step and exports nothing.
+        for (final String tag : new String[] {"v1.0.0", "v0.0.0", "v10.20.30", "v1.0.0-rc.1", "v1.0.0-0",
+                "v1.0.0-0a", "v1.0.0-alpha.beta.1", "v1.0.0-x-y-z.---"}) {
+            final ReleaseVersion result = releaseVersion(setVersion, tag);
+            assertEquals("publish.yml rejects the tag " + tag, 0, result.status);
+            assertEquals("publish.yml exports another version for " + tag, tag.substring(1), result.exported);
         }
         for (final String tag : new String[] {"1.0.0", "v", "vv1.0", "v1.0", "v1.0.", "v.1.0", "v1x0x0", "xv1.0.0",
-                "v1.0.0x", "v1.0.0 ", "v1.0.0-", "v1.0.0+build", "v1.0.0-SNAPSHOT", "v1.0.0-snapshot"}) {
-            final String result = releaseVersion(setVersion, tag);
-            assertTrue("publish.yml accepts the tag \"" + tag + "\": " + result, !result.startsWith("0 ") && result.endsWith(" "));
+                "v1.0.0x", "v1.0.0 ", "v01.0.0", "v1.00.0", "v1.0.00", "v1.0.0+build", "v1.0.0-", "v1.0.0-.rc",
+                "v1.0.0-rc.", "v1.0.0-rc..1", "v1.0.0-01", "v1.0.0-rc.01", "v1.0.0-rc_1", "v1.0.0-SNAPSHOT",
+                "v1.0.0-snapshot"}) {
+            final ReleaseVersion result = releaseVersion(setVersion, tag);
+            assertTrue("publish.yml accepts the tag \"" + tag + "\"", result.status != 0);
+            assertNull("publish.yml exports a version for the tag \"" + tag + "\"", result.exported);
         }
         final String publish = steps.get(publication).get("run").toString();
         assertTrue("publish.yml publishes another version than the gates build: " + publish,
@@ -165,9 +175,19 @@ public class ReleaseWorkflowTest {
                                 .matcher(publish.replace("-PVERSION_NAME=", "")).find());
     }
 
-    // Runs the release version step for a tag; returns its exit status and the VERSION_NAME it
-    // exports (empty if none), separated by a space.
-    private static String releaseVersion(String script, String tag) {
+    private static final class ReleaseVersion {
+        final int status;
+        @Nullable
+        final String exported;
+
+        ReleaseVersion(int status, String exported) {
+            this.status = status;
+            this.exported = exported;
+        }
+    }
+
+    // Runs the release version step for a tag: its exit status and the VERSION_NAME it exports.
+    private static ReleaseVersion releaseVersion(String script, String tag) {
         try {
             final File env = File.createTempFile("github-env", null);
             final File out = File.createTempFile("release-version", null);
@@ -177,11 +197,11 @@ public class ReleaseWorkflowTest {
                 builder.environment().put("GITHUB_REF_NAME", tag);
                 builder.environment().put("GITHUB_ENV", env.getAbsolutePath());
                 final int status = builder.start().waitFor();
-                String version = "";
+                String version = null;
                 for (final String line : Files.readAllLines(env.toPath(), StandardCharsets.UTF_8)) {
                     if (line.startsWith("VERSION_NAME=")) version = line.substring("VERSION_NAME=".length());
                 }
-                return status + " " + version;
+                return new ReleaseVersion(status, version);
             } finally {
                 assertTrue(env.delete() && out.delete());
             }
