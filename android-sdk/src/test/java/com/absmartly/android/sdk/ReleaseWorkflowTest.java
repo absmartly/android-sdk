@@ -101,6 +101,11 @@ public class ReleaseWorkflowTest {
             assertFalse(file + " runs a step up to the gates conditionally: " + steps.get(i), isConditional(steps.get(i)));
             assertFalse(file + " reads a credential up to the gates: " + steps.get(i), namesSecrets(steps.get(i)));
         }
+        // A conditional step after the gates may run when a gate failed, so it reads no secret.
+        for (final Map<String, Object> later : steps.subList(gates + 1, steps.size())) {
+            assertFalse(file + " may read a credential after a failed gate: " + later,
+                    isConditional(later) && namesSecrets(later));
+        }
         return new Object[] {steps, gates};
     }
 
