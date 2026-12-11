@@ -14,14 +14,9 @@ For the full core API reference, please refer to the [Java SDK documentation](ht
 
 ## Compatibility
 
-The A/B Smartly Android SDK is compatible with Android 5.0 and later (API level 21+).
+The A/B Smartly Android SDK is compatible with Android 7.0 and later (API level 24+). It is compiled against Android 16 (API level 36), its unit tests run under Robolectric on API levels 24, 34, 35 and 36, and apps that use it can target API level 36.
 
-The `android.permission.INTERNET` permission is required. To add this permission to your application, ensure the following line is present in the `AndroidManifest.xml` file:
-```xml
-<uses-permission android:name="android.permission.INTERNET"/>
-```
-
-If you target Android 6.0 or earlier, a few extra steps are outlined below for installation and initialization.
+The SDK declares the `android.permission.INTERNET` permission in its own manifest, and the Android build merges it into your app's manifest, so you do not need to add it yourself.
 
 ## Installation
 
@@ -35,25 +30,40 @@ dependencies {
 }
 ```
 
-The SDK brings in the Java SDK core as `com.absmartly.sdk:core-api-java6`, which supports Android 5.0 and later. Do not also depend on `com.absmartly.sdk:core-api`: both artifacts contain the same classes, so the build fails with duplicate classes, and mixing versions fails at run time. If another dependency brings in `core-api`, exclude it:
+The SDK brings in the Java SDK core as `com.absmartly.sdk:core-api`, the Java SDK build for Android API level 24 and later. Its asynchronous methods return the platform `java.util.concurrent.CompletableFuture`. Do not also depend on `com.absmartly.sdk:core-api-java6`: both artifacts contain the same classes, so the build fails with duplicate classes, and mixing versions fails at run time. If another dependency brings in `core-api-java6`, exclude it:
 
 ```gradle
 configurations.all {
-    exclude group: 'com.absmartly.sdk', module: 'core-api'
+    exclude group: 'com.absmartly.sdk', module: 'core-api-java6'
 }
 ```
 
-#### Android 6.0 or earlier
+#### HTTP Client
 
-When targeting Android 6.0 or earlier, the default Java Security Provider will not work. Using [Conscrypt](https://github.com/google/conscrypt) is recommended. Follow these [instructions](https://github.com/google/conscrypt/blob/master/README.md) to install it as a dependency.
+The SDK sends its requests with `AndroidHTTPClient`, which runs on the platform's `HttpURLConnection`. Apache HttpClient, which the Java SDK's `DefaultHTTPClient` uses, is not a dependency of the Android SDK. `AndroidHTTPClient` takes the same `DefaultHTTPClientConfig` as `DefaultHTTPClient` and sends the same requests, with the same retries, redirects and timeouts and the same response mapping; its Javadoc lists the transport-level differences.
+
+With the Java SDK directly, pass an `AndroidHTTPClient`, or your own `HTTPClient` implementation, to `Client.create(clientConfig, httpClient)`. Do not call `Client.create(clientConfig)` or `ABSmartly.builder()`: they create a `DefaultHTTPClient`, which fails with `NoClassDefFoundError` because Apache HttpClient is not on the classpath. For the same reason, a ProGuard rule that keeps all of `com.absmartly.**` makes R8 report the missing Apache classes; keep `com.absmartly.android.**` and `com.absmartly.sdk.json.**` instead.
 
 #### ProGuard / R8 Rules
 
-The Android SDK ships with consumer ProGuard rules that are automatically applied when building your release APK. These rules ensure the JSON model classes used for serialization/deserialization are preserved. If you encounter issues, verify the following rules are active:
+The Android SDK ships with consumer ProGuard rules that are automatically applied when building your release APK. These rules ensure the JSON model classes used for serialization/deserialization are preserved, and silence warnings about an optional class of the logging library that is not on Android. If you encounter issues, verify the following rules are active:
 
 ```proguard
 -keep class com.absmartly.sdk.json.** { *; }
 -keep class com.fasterxml.jackson.** { *; }
+-dontwarn org.slf4j.impl.StaticLoggerBinder
+```
+
+#### Network Security
+
+Use an `https://` endpoint. The SDK's `HttpURLConnection` follows your app's cleartext policy (`android:usesCleartextTraffic` or a network security configuration), but Android enforces that policy on a best-effort basis, so do not rely on it to stop an `http://` endpoint.
+
+#### Auto Backup
+
+The SDK stores cached context data and publish events in the SQLite database `absmartly.db` in your app's database directory. Android Auto Backup includes app databases by default, so this database, which holds unit identifiers, is backed up and restored to other devices unless you exclude it. To exclude it, add this rule to your backup configuration. Android 12 and later read `android:dataExtractionRules` (add the rule to both its `<cloud-backup>` and `<device-transfer>` sections) only for apps that target API level 31 or later; apps that target API level 30 or lower, and every app on Android 11 and earlier, use `android:fullBackupContent`. If your app sets both, add the rule to both. A `database` rule also covers the database's journal files.
+
+```xml
+<exclude domain="database" path="absmartly.db" />
 ```
 
 ## Getting Started
@@ -101,10 +111,11 @@ final ABSmartlyAndroid sdk = ABSmartlyAndroid.create(
 
 #### Advanced Configuration (Java SDK directly)
 
-For advanced use cases where you need full control over the Client and configuration:
+For advanced use cases where you need full control over the Client and configuration. Pass the HTTP client explicitly (see [HTTP Client](#http-client)):
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 
 final ClientConfig clientConfig = ClientConfig.create()
     .setEndpoint("https://your-company.absmartly.io/v1")
@@ -112,7 +123,7 @@ final ClientConfig clientConfig = ClientConfig.create()
     .setApplication("android-app")
     .setEnvironment("production");
 
-final Client absmartlyClient = Client.create(clientConfig);
+final Client absmartlyClient = Client.create(clientConfig, AndroidHTTPClient.create());
 
 final ABSmartlyConfig sdkConfig = ABSmartlyConfig.create()
     .setClient(absmartlyClient);
@@ -126,6 +137,7 @@ If you are using the Java SDK directly, you can create the SQLite cache alongsid
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 import com.absmartly.android.sdk.cache.SqliteAndroidLocalCache;
 
 final SqliteAndroidLocalCache cache = new SqliteAndroidLocalCache(getApplicationContext());
@@ -136,7 +148,7 @@ final ClientConfig clientConfig = ClientConfig.create()
     .setApplication("android-app")
     .setEnvironment("production");
 
-final Client absmartlyClient = Client.create(clientConfig);
+final Client absmartlyClient = Client.create(clientConfig, AndroidHTTPClient.create());
 
 final ABSmartlyConfig sdkConfig = ABSmartlyConfig.create()
     .setClient(absmartlyClient);
@@ -155,9 +167,9 @@ try {
 
 `ABSmartlyAndroid` creates the Java SDK and the cache together and closes both in its `close()` (the cache is closed even if closing the Java SDK fails). It does not plug the cache into the SDK either: the SDK still uses its default `ContextDataProvider` and `ContextEventHandler`, so use `getCache()` to read and write cached data yourself.
 
-#### Android 6.0 or earlier
+#### Custom Security Provider
 
-When targeting Android 6.0 or earlier, set the Java Security Provider for SSL to *Conscrypt*. With `ABSmartlyAndroid`, pass it to the builder:
+The SDK uses the platform's default security provider for HTTPS, which works on every supported Android version. To use a different provider, for example [Conscrypt](https://github.com/google/conscrypt) bundled with your app, pass it to the builder:
 
 ```java
 import org.conscrypt.Conscrypt;
@@ -176,6 +188,7 @@ With the Java SDK directly, create the *Client* instance as follows:
 
 ```java
 import com.absmartly.sdk.*;
+import com.absmartly.android.sdk.AndroidHTTPClient;
 import org.conscrypt.Conscrypt;
 
 final ClientConfig clientConfig = ClientConfig.create()
@@ -187,7 +200,7 @@ final ClientConfig clientConfig = ClientConfig.create()
 final DefaultHTTPClientConfig httpClientConfig = DefaultHTTPClientConfig.create()
     .setSecurityProvider(Conscrypt.newProvider());
 
-final DefaultHTTPClient httpClient = DefaultHTTPClient.create(httpClientConfig);
+final AndroidHTTPClient httpClient = AndroidHTTPClient.create(httpClientConfig);
 
 final Client absmartlyClient = Client.create(clientConfig, httpClient);
 
@@ -215,7 +228,7 @@ final ABSmartly sdk = ABSmartly.create(sdkConfig);
 
 ## Creating a New Context
 
-The examples in this README build maps with `HashMap` rather than `Map.of()`, which is a Java 9 API only available on Android 11 (API 30) and later, while this SDK supports API 21+.
+The examples in this README build maps with `HashMap` rather than `Map.of()`, which is a Java 9 API only available on Android 11 (API 30) and later, while this SDK supports API 24+.
 
 ### Synchronously
 
@@ -399,6 +412,23 @@ context.getVariableValue("button.color", "blue");           // the control varia
 context.publish();                                          // one exposure: the holdout's
 ```
 
+### Switchback Experiments
+
+Switchback experiments need no new API: `getTreatment`, `peekTreatment` and the variable methods return the variant for the current time period, and the SDK emits one exposure per period while time moves forward. A switchback is clustered by attribute: the experiment links one or more unit types to an attribute path, so set those units and attributes on the context. The first linked unit whose attribute holds a value serves the experiment, and that value is its cluster; linked units without a value are skipped. If no linked unit gives a value, the units that give one disagree, or the value is outside the experiment's allowed values, the context gets the control variant and records no exposure, unless an override (`setOverride()`) is set for the experiment: the override still applies and is exposed. Holdouts do not apply to switchbacks. Assignment rules do apply, ahead of the time schedule.
+
+Within a period, the variant is chosen from the cluster attribute at the first read of the experiment (`getTreatment`, `peekTreatment` or a variable read) and kept for the rest of that period. Set the cluster attribute before the first read and keep it the same for the whole period. Changing it later in the same period, before the exposure is published, is not supported: the SDK keeps the variant it already chose, and the new value takes effect in the next period. The Java and JavaScript SDKs work the same way.
+
+```java
+final Map<String, Object> store = new HashMap<>();
+store.put("region", "lisbon");
+
+context.setUnit("store_id", "store-0042");
+context.setAttribute("store", store);
+final int treatment = context.getTreatment("exp_switchback_pricing");
+```
+
+The period is computed from the device clock, so a device whose clock is wrong is served the variant of the period its clock shows. See the Java SDK's [SWITCHBACK.md](https://github.com/absmartly/java-sdk/blob/v1.10.0/SWITCHBACK.md) for the serving rules.
+
 ### Semver Operators
 
 Audience filters and rule conditions can compare versions with `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte`, for example `app_version >= 2.4.0`. A leading `v` and build metadata are ignored, missing parts count as `0` (`1.2` equals `1.2.0`), and a pre-release ranks below its release (`2.4.0-beta.1 < 2.4.0`).
@@ -444,6 +474,24 @@ context.closeAsync()
         Log.e("ABSmartly", "failed to close context", ex);
         return null;
     });
+```
+
+### Background Execution (Android 15 and later)
+
+Android 15 and later block network requests from apps that are no longer in a valid process lifecycle, for example a few seconds after the app moves to the background. A publish that starts then fails. The SDK keeps the events of a failed publish in memory and sends them with the next publish, but they are lost if the process ends first. To send pending events while the app is still in the foreground, publish or close the context when your app leaves the foreground, for example in `onStop()`:
+
+```java
+@Override
+protected void onStop() {
+    super.onStop();
+    if (absmartlyContext != null) {
+        absmartlyContext.publishAsync()
+            .exceptionally(ex -> {
+                Log.e("ABSmartly", "failed to publish", ex);
+                return null;
+            });
+    }
+}
 ```
 
 ### Custom Event Logger
@@ -715,7 +763,7 @@ import android.util.Log;
 import androidx.appcompat.app.AppCompatActivity;
 import com.absmartly.android.sdk.ABSmartlyAndroid;
 import com.absmartly.sdk.*;
-import java8.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletableFuture;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -771,7 +819,7 @@ public class MainActivity extends AppCompatActivity {
 
 ## Cross-SDK Scenarios
 
-`CrossSdkScenariosTest` replays the holdout scenarios (203-227) and the assignment-rule, semver, audience re-evaluation, system-attribute and X-Agent scenarios (230-253 and 300-323) from [cross-sdk-tests](https://github.com/absmartly/cross-sdk-tests), recorded from the JavaScript SDK, against `ABSmartlyAndroid`. The scenario files are vendored in `android-sdk/src/test/resources/cross-sdk/`, each with the cross-sdk-tests commit it was copied from, and CI checks them against that commit (`.github/scripts/check_cross_sdk_scenarios.py`).
+`CrossSdkScenariosTest` replays the holdout scenarios (203-227), the assignment-rule, semver, audience re-evaluation, system-attribute and X-Agent scenarios (230-253 and 300-332) and the switchback scenarios (400-425) from [cross-sdk-tests](https://github.com/absmartly/cross-sdk-tests) against `ABSmartlyAndroid`. The switchback golden-vector scenarios (400-405) call the core's switchback assignment functions directly, as the Java wrapper does. The scenario files are vendored in `android-sdk/src/test/resources/cross-sdk/`, each with the cross-sdk-tests commit it was copied from, and CI checks them against that commit (`.github/scripts/check_cross_sdk_scenarios.py`).
 
 ## Android-Specific Components
 

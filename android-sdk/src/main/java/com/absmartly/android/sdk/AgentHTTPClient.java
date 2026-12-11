@@ -8,8 +8,7 @@ import com.absmartly.sdk.HTTPClient;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
-
-import java8.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Sends the Android SDK identity as the X-Agent header. core-api sets X-Agent to its own

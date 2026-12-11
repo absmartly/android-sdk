@@ -5,6 +5,7 @@ import android.content.Context;
 import com.absmartly.sdk.ContextConfig;
 import com.absmartly.sdk.ContextEventLogger;
 import com.absmartly.sdk.DefaultContextDataDeserializer;
+import com.absmartly.sdk.internal.SwitchbackAssigner;
 import com.absmartly.sdk.json.ContextData;
 import com.absmartly.sdk.json.Experiment;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -24,6 +25,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -40,19 +42,23 @@ import static org.junit.Assert.fail;
 
 /**
  * Replays the cross-SDK assignment-rule, semver, audience re-evaluation, system-attribute and
- * X-Agent scenarios (230-253 and 300-323 of absmartly/cross-sdk-tests) and the holdout scenarios
- * (203-227), recorded from the JavaScript SDK, against ABSmartlyAndroid. The fixtures are pinned
- * copies; CI checks each against the upstream file at its recorded commit.
+ * X-Agent scenarios (230-253 and 300-332 of absmartly/cross-sdk-tests), the holdout scenarios
+ * (203-227) and the switchback scenarios (400-425) against ABSmartlyAndroid. The fixtures are
+ * pinned copies; CI checks each against the upstream file at its recorded commit.
  *
  * The scenarios expect an exposure event from each step that queues one. Here the exposures are
  * collected in order and compared with what the context actually publishes at the end, which also
- * checks that the exposure flags, including ruleOverride, survive serialization.
+ * checks that the exposure flags, including ruleOverride, survive serialization. The data of each
+ * logged exposure, goal and publish event, and the body of each explicit publish, is compared with
+ * the scenario's expected data and, where the scenario gives one, with the shape of an earlier
+ * step's event (sameShapeAs), as the cross-SDK test runner does.
  */
 @RunWith(ParameterizedRobolectricTestRunner.class)
 public class CrossSdkScenariosTest {
     private static final String[] RESOURCES = {
             "cross-sdk/assignment_rules_semver_scenarios.json",
             "cross-sdk/holdout_scenarios.json",
+            "cross-sdk/switchback_scenarios.json",
     };
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -108,7 +114,10 @@ public class CrossSdkScenariosTest {
     private com.absmartly.sdk.Context context;
     private final List<JsonNode> expectedExposures = new ArrayList<>();
     private int exposuresExpectedAtLastPublish;
-    private final BlockingQueue<String> loggedEvents = new LinkedBlockingQueue<>();
+    private final BlockingQueue<LoggedEvent> loggedEvents = new LinkedBlockingQueue<>();
+    // What each step logged and, for an explicit publish, the one request it sent: sameShapeAs
+    // compares a later step's event or request body with these.
+    private final List<StepRecord> steps = new ArrayList<>();
     private volatile ContextData readyData;
     private volatile ContextData refreshData;
 
@@ -163,6 +172,10 @@ public class CrossSdkScenariosTest {
         final JsonNode expect = step.get("expect");
         final String where = name + " step " + index + " (" + action + ")";
         loggedEvents.clear();
+        while (steps.size() <= index) {
+            steps.add(new StepRecord());
+        }
+        final int requestsBefore = http.requests("PUT").size();
 
         Object result = null;
         switch (action) {
@@ -182,7 +195,7 @@ public class CrossSdkScenariosTest {
                 }
                 assertTrue(where, context.isReady());
                 assertCreateResult(where, expect.get("result"));
-                assertLoggedEvents(where, action, expect);
+                assertLoggedEvents(where, index, action, expect);
                 for (final JsonNode event : expect.get("events")) {
                     // A ready event without data (scenarios 214-222) only counts.
                     if ("ready".equals(event.get("type").asText()) && event.has("data")) {
@@ -229,6 +242,23 @@ public class CrossSdkScenariosTest {
                 http.setContextData(MAPPER.writeValueAsString(params.get("newData")));
                 context.refresh();
                 break;
+            // The switchback golden vectors (scenarios 400-405) call the core's assignment functions
+            // directly, as the Java wrapper does: they have no context. The 64-bit values arrive as
+            // decimal strings so that they are parsed exactly.
+            case "switchbackAssign":
+                assertEquals(where, expect.get("result"), MAPPER.valueToTree(SwitchbackAssigner.assign(
+                        params.get("clusterUnit").asText(), Long.parseLong(params.get("periodIndex").asText()),
+                        Long.parseLong(params.get("seed").asText()), params.get("armCount").asInt())));
+                assertTrue(where + ": events", expect.get("events").isEmpty());
+                return;
+            case "switchbackPermutation":
+                assertEquals(where, expect.get("result"), MAPPER.valueToTree(SwitchbackAssigner.fisherYatesPermutation(
+                        params.get("armCount").asInt(),
+                        SwitchbackAssigner.baseHash(params.get("clusterUnit").asText(),
+                                Long.parseLong(params.get("cycleIndex").asText()),
+                                Long.parseLong(params.get("seed").asText())))));
+                assertTrue(where + ": events", expect.get("events").isEmpty());
+                return;
             default:
                 fail(where + ": unsupported action");
         }
@@ -242,7 +272,10 @@ public class CrossSdkScenariosTest {
                 expectedExposures.add(event.has("data") ? event.get("data") : MAPPER.createObjectNode());
             }
         }
-        assertLoggedEvents(where, action, expect);
+        assertLoggedEvents(where, index, action, expect);
+        if ("publish".equals(action)) {
+            assertPublishRequest(where, index, requestsBefore, expect);
+        }
         for (final JsonNode event : expect.get("events")) {
             if ("refresh".equals(event.get("type").asText()) && event.has("data")) {
                 assertEventExperiments(where + ": refresh event data", event.get("data").get("experiments"),
@@ -258,29 +291,195 @@ public class CrossSdkScenariosTest {
                 context.getPendingCount());
     }
 
-    // The event types the context logged during this step, in order. Payloads are compared through
-    // the published exposures and the ready experiments. Core logs ready and refresh on the HTTP
-    // thread after completing the future the step waited on, so each expected event may arrive a
-    // little later, and on the steps that log off-thread a late extra one is waited for briefly
-    // rather than left for the next step.
-    private void assertLoggedEvents(String where, String action, JsonNode expect) throws InterruptedException {
+    // The events the context logged during this step, in order. Core logs ready and refresh on the
+    // HTTP thread after completing the future the step waited on, so each expected event may arrive a
+    // little later, and on the steps that log off-thread a late extra one is waited for briefly rather
+    // than left for the next step. Ready and refresh payloads are compared through the experiment
+    // names; exposure, goal and publish payloads here.
+    private void assertLoggedEvents(String where, int index, String action, JsonNode expect)
+            throws InterruptedException {
         final List<String> expected = new ArrayList<>();
-        final List<String> logged = new ArrayList<>();
+        final List<LoggedEvent> logged = new ArrayList<>();
         for (final JsonNode event : expect.get("events")) {
             expected.add(event.get("type").asText());
-            final String next = loggedEvents.poll(5, TimeUnit.SECONDS);
+            final LoggedEvent next = loggedEvents.poll(5, TimeUnit.SECONDS);
             if (next != null) {
                 logged.add(next);
             }
         }
         final boolean offThread = action.startsWith("createContext") || "refresh".equals(action)
                 || "publish".equals(action);
-        final String extra = offThread ? loggedEvents.poll(50, TimeUnit.MILLISECONDS) : loggedEvents.poll();
+        final LoggedEvent extra = offThread ? loggedEvents.poll(50, TimeUnit.MILLISECONDS) : loggedEvents.poll();
         if (extra != null) {
             logged.add(extra);
             loggedEvents.drainTo(logged);
         }
-        assertEquals(where + ": events", expected, logged);
+        final List<String> types = new ArrayList<>();
+        for (final LoggedEvent event : logged) {
+            types.add(event.type);
+        }
+        assertEquals(where + ": events", expected, types);
+        steps.get(index).events = logged;
+
+        int i = 0;
+        for (final JsonNode event : expect.get("events")) {
+            final LoggedEvent actual = logged.get(i);
+            final String at = where + ": events[" + i + "]";
+            if (event.has("sameShapeAs")) {
+                assertSameShape(at + " sameShapeAs step " + event.get("sameShapeAs").asInt(), actual.data,
+                        referenceEvent(at, index, event.get("sameShapeAs").asInt(), i));
+            }
+            if (actual.data != null && event.has("data")) {
+                assertDataMatches(at + ".data", event, actual.data);
+            }
+            ++i;
+        }
+    }
+
+    // The event at the same position in an earlier step, as the cross-SDK runner resolves sameShapeAs.
+    private JsonNode referenceEvent(String where, int index, int reference, int position) {
+        assertTrue(where + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
+        final List<LoggedEvent> events = steps.get(reference).events;
+        assertTrue(where + ": step " + reference + " has no event " + position, position < events.size());
+        final JsonNode data = events.get(position).data;
+        assertTrue(where + ": step " + reference + " event " + position + " has no data", data != null);
+        return data;
+    }
+
+    // An explicit publish sends exactly one request, as the core publishes all pending events in one
+    // PUT; its body matches the expected publish data.
+    private void assertPublishRequest(String where, int index, int requestsBefore, JsonNode expect)
+            throws IOException {
+        final List<RecordingHTTPClient.Request> requests = http.requests("PUT");
+        JsonNode published = null;
+        for (final JsonNode event : expect.get("events")) {
+            if ("publish".equals(event.get("type").asText())) {
+                assertTrue(where + ": one publish event per step", published == null);
+                published = event;
+            }
+        }
+        assertEquals(where + ": publish requests", published != null ? 1 : 0, requests.size() - requestsBefore);
+        if (published == null) {
+            return;
+        }
+        final JsonNode body = MAPPER.readTree(requests.get(requestsBefore).bodyString());
+        steps.get(index).publishBody = body;
+        final String at = where + ": request body";
+        if (published.has("sameShapeAs")) {
+            final int reference = published.get("sameShapeAs").asInt();
+            assertTrue(at + ": sameShapeAs must name an earlier step", reference >= 0 && reference < index);
+            final JsonNode referenceBody = steps.get(reference).publishBody;
+            assertTrue(at + ": step " + reference + " sent no publish request", referenceBody != null);
+            assertSameShape(at + " sameShapeAs step " + reference, body, referenceBody);
+        }
+        if (published.has("data")) {
+            assertDataMatches(at, published, body);
+        }
+    }
+
+    // The expected data is a subset of the actual: every expected field must be present and equal,
+    // numbers by value (1 equals 1.0). A publish's units are matched in any order when the scenario
+    // sets unorderedUnits, because an SDK publishes them in its own map order.
+    private static void assertDataMatches(String where, JsonNode expectedEvent, JsonNode actual) {
+        final JsonNode expected = expectedEvent.get("data");
+        if (!expected.isObject() || !actual.isObject()) {
+            assertTrue(where + ": expected " + expected + " but was " + actual, matches(actual, expected));
+            return;
+        }
+        final Iterator<Map.Entry<String, JsonNode>> fields = expected.fields();
+        while (fields.hasNext()) {
+            final Map.Entry<String, JsonNode> field = fields.next();
+            final JsonNode value = actual.get(field.getKey());
+            final boolean ok = "units".equals(field.getKey()) && expectedEvent.path("unorderedUnits").asBoolean(false)
+                    ? matchesUnordered(value, field.getValue())
+                    : matches(value, field.getValue());
+            assertTrue(where + "." + field.getKey() + ": expected " + field.getValue() + " but was " + value, ok);
+        }
+    }
+
+    static boolean matches(JsonNode actual, JsonNode expected) {
+        if (actual == null || actual.isMissingNode()) {
+            return false;
+        }
+        if (expected.isObject()) {
+            if (!actual.isObject()) {
+                return false;
+            }
+            final Iterator<Map.Entry<String, JsonNode>> fields = expected.fields();
+            while (fields.hasNext()) {
+                final Map.Entry<String, JsonNode> field = fields.next();
+                if (!matches(actual.get(field.getKey()), field.getValue())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (expected.isArray()) {
+            if (!actual.isArray() || actual.size() != expected.size()) {
+                return false;
+            }
+            for (int i = 0; i < expected.size(); ++i) {
+                if (!matches(actual.get(i), expected.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (expected.isNumber()) {
+            return actual.isNumber() && actual.decimalValue().compareTo(expected.decimalValue()) == 0;
+        }
+        return expected.equals(actual);
+    }
+
+    static boolean matchesUnordered(JsonNode actual, JsonNode expected) {
+        if (actual == null || !actual.isArray() || !expected.isArray() || actual.size() != expected.size()) {
+            return false;
+        }
+        final List<JsonNode> remaining = new ArrayList<>();
+        for (final JsonNode element : actual) {
+            remaining.add(element);
+        }
+        for (final JsonNode element : expected) {
+            boolean found = false;
+            for (int i = 0; i < remaining.size(); ++i) {
+                if (matches(remaining.get(i), element)) {
+                    remaining.remove(i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Field names and array lengths only, recursively: values may differ (another experiment's id),
+    // but an added or dropped field may not.
+    static void assertSameShape(String where, JsonNode actual, JsonNode reference) {
+        assertTrue(where + ": no event data", actual != null);
+        if (reference.isObject()) {
+            assertTrue(where + ": expected an object but was " + actual, actual.isObject());
+            final List<String> referenceKeys = new ArrayList<>();
+            reference.fieldNames().forEachRemaining(referenceKeys::add);
+            final List<String> actualKeys = new ArrayList<>();
+            actual.fieldNames().forEachRemaining(actualKeys::add);
+            Collections.sort(referenceKeys);
+            Collections.sort(actualKeys);
+            assertEquals(where + " keys", referenceKeys, actualKeys);
+            for (final String key : referenceKeys) {
+                assertSameShape(where + "." + key, actual.get(key), reference.get(key));
+            }
+        } else if (reference.isArray()) {
+            assertTrue(where + ": expected an array but was " + actual, actual.isArray());
+            assertEquals(where + " length", reference.size(), actual.size());
+            for (int i = 0; i < reference.size(); ++i) {
+                assertSameShape(where + "[" + i + "]", actual.get(i), reference.get(i));
+            }
+        } else {
+            assertTrue(where + ": expected a value but was " + actual, !actual.isContainerNode());
+        }
     }
 
     // The SDK rejects the client configuration, so no context is created. The cross-SDK wrappers
@@ -310,16 +509,35 @@ public class CrossSdkScenariosTest {
         }
     }
 
+    private static final class StepRecord {
+        List<LoggedEvent> events = Collections.emptyList();
+        JsonNode publishBody;
+    }
+
+    private static final class LoggedEvent {
+        final String type;
+        final JsonNode data;
+
+        LoggedEvent(String type, JsonNode data) {
+            this.type = type;
+            this.data = data;
+        }
+    }
+
     private ContextConfig contextConfig(JsonNode params) {
         final ContextConfig config = ContextConfig.create().setEventLogger(new ContextEventLogger() {
             @Override
             public void handleEvent(com.absmartly.sdk.Context context, EventType event, Object data) {
+                JsonNode json = null;
                 if (event == EventType.Ready) {
                     readyData = (ContextData) data;
                 } else if (event == EventType.Refresh) {
                     refreshData = (ContextData) data;
+                } else if (event == EventType.Exposure || event == EventType.Goal || event == EventType.Publish) {
+                    // Serialized when logged, as the cross-SDK wrappers do, so later changes don't show.
+                    json = MAPPER.valueToTree(data);
                 }
-                loggedEvents.add(event.name().toLowerCase(Locale.ROOT));
+                loggedEvents.add(new LoggedEvent(event.name().toLowerCase(Locale.ROOT), json));
             }
         });
         final Iterator<Map.Entry<String, JsonNode>> units = params.get("units").fields();

@@ -14,3 +14,6 @@
     @com.fasterxml.jackson.annotation.* <fields>;
     @com.fasterxml.jackson.annotation.* <methods>;
 }
+# slf4j-api 1.7, which core-api logs through, looks for a logging binding that is not on Android.
+# Without this a minified consumer build (R8) fails with "Missing class".
+-dontwarn org.slf4j.impl.StaticLoggerBinder

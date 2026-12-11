@@ -13,39 +13,44 @@ group = GROUP_ID
 version = VERSION
 
 android {
-    namespace 'com.absmartly.android.sdk'
-    compileSdk 34
+    namespace = 'com.absmartly.android.sdk'
+    compileSdk = 36
 
     defaultConfig {
-        minSdk 21
-        targetSdk 34
-        versionCode 1
-        versionName VERSION
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = VERSION
 
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Sent in the X-Agent header and the sdk_version system attribute.
         buildConfigField "String", "SDK_VERSION", "\"${VERSION}\""
     }
 
     buildFeatures {
-        buildConfig true
+        buildConfig = true
     }
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             consumerProguardFiles 'consumer-proguard-rules.pro'
         }
     }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
     testOptions {
         unitTests {
             includeAndroidResources = true
+            all {
+                // Read by ReleaseWorkflowTest; a change reruns the tests.
+                inputs.files(rootProject.file('.github/workflows'), rootProject.file('.github/scripts'))
+                        .withPropertyName('repositoryFiles')
+            }
         }
     }
     publishing {
@@ -57,32 +62,76 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.annotation:annotation:1.7.1'
+    // Nullability annotations for the compiler and IDEs, with CLASS retention: nothing reads them
+    // at run time, so apps do not need them. As an implementation dependency, annotation 1.11.0
+    // would add kotlin-stdlib 2.1 to every app, which apps on Kotlin below 2.0 cannot compile with.
+    compileOnly 'androidx.annotation:annotation:1.11.0'
+    testCompileOnly 'androidx.annotation:annotation:1.11.0'
 
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.10.3'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
     // The last Mockito line that runs on Java 8, matching the SDK's class version.
     testImplementation 'org.mockito:mockito-core:4.11.0'
+    // ReleaseWorkflowTest parses the workflows; the version Robolectric already brings.
+    testImplementation 'org.yaml:snakeyaml:2.7'
 
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
 
-    // core-api-java6 is the Java 6 / Android API 19+ build of the Java SDK core (core-api itself
-    // needs API 24+ since 1.8.0). 1.9.0 is the release of absmartly/java-sdk#22: audiences and
-    // assignment rules always see the configured application and environment, and no app_version
-    // is injected or published. Use only one of core-api and core-api-java6: they hold the same
-    // classes.
-    api 'com.absmartly.sdk:core-api-java6:1.9.0'
-    api 'net.sourceforge.streamsupport:streamsupport-minifuture:1.7.4'
+    // core-api is the Java 8 / Android API 24+ build of the Java SDK core: its futures are the
+    // platform java.util.concurrent.CompletableFuture. 1.10.0 adds switchback serving. Use only
+    // one of core-api and core-api-java6: they hold the same classes.
+    api('com.absmartly.sdk:core-api:1.10.0') {
+        // The SDK's AndroidHTTPClient replaces core-api's DefaultHTTPClient, so these are not
+        // needed, and their META-INF/DEPENDENCIES files collide when an app is packaged.
+        exclude group: 'org.apache.httpcomponents.client5'
+        exclude group: 'org.apache.httpcomponents.core5'
+    }
     // Jackson 2.14+ introspection calls Constructor/Method.getParameterCount(), which is
-    // unavailable before Android API 26. The SDK declares minSdk 21, so the dependency is
-    // pinned to the latest 2.13.x line (last release compatible with API 21-25), which is newer
-    // than the 2.13.4.2 that core-api-java6 brings in transitively.
+    // unavailable before Android API 26. The SDK declares minSdk 24, so the dependency is
+    // pinned to the latest 2.13.x line (last release compatible with API 24-25), which is newer
+    // than the 2.13.4.2 that core-api brings in transitively.
     implementation 'com.fasterxml.jackson.core:jackson-databind:2.13.5'
 }
 
 task ship() {
     dependsOn('publish')
+}
+
+// The consumer rules reach apps only through the proguard.txt packaged in the AAR.
+tasks.register('checkConsumerProguardRules') {
+    def aar = tasks.named('bundleReleaseAar').flatMap { it.archiveFile }
+    def source = layout.projectDirectory.file('consumer-proguard-rules.pro')
+    def marker = layout.buildDirectory.file('checkConsumerProguardRules/ok')
+    inputs.file(aar)
+    inputs.file(source)
+    outputs.file(marker)
+    doLast {
+        def rules = { String text -> text.readLines()*.trim().findAll { it && !it.startsWith('#') } }
+        def expected = rules(source.asFile.getText('UTF-8'))
+        def zip = new java.util.zip.ZipFile(aar.get().asFile)
+        try {
+            def entry = zip.getEntry('proguard.txt')
+            if (entry == null) {
+                throw new GradleException('The release AAR has no proguard.txt (consumerProguardFiles)')
+            }
+            def missing = expected - rules(zip.getInputStream(entry).getText('UTF-8'))
+            if (missing) {
+                throw new GradleException("The release AAR's proguard.txt is missing: ${missing}")
+            }
+        } finally {
+            zip.close()
+        }
+        marker.get().asFile.text = "${expected.size()} rules\n"
+    }
+}
+tasks.named('check') {
+    dependsOn 'checkConsumerProguardRules'
+}
+
+// PlatformContractTest reads the consumer rules from the source file, so a changed rule reruns it.
+tasks.withType(Test).configureEach {
+    inputs.file('consumer-proguard-rules.pro').withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 afterEvaluate {
@@ -113,7 +162,7 @@ afterEvaluate {
             }
         }
         useGpgCmd()
-        required { is_release_version }
+        required = { is_release_version }
 
         sign publishing.publications.release
     }

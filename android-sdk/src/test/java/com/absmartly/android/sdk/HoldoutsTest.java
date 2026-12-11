@@ -25,7 +25,7 @@ import static org.junit.Assert.assertTrue;
 /**
  * Holdouts through ABSmartlyAndroid: the context payload is fetched and parsed by the real Client
  * path and the exposures are read from the published request body. The holdout logic itself is in
- * core-api-java6 (com.absmartly.sdk.ContextHoldoutTest runs its unit tests against the same jar).
+ * core-api (com.absmartly.sdk.ContextHoldoutTest runs its unit tests against the same jar).
  */
 @RunWith(RobolectricTestRunner.class)
 public class HoldoutsTest {
