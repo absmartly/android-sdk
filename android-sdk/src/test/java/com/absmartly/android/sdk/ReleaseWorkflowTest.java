@@ -112,10 +112,11 @@ public class ReleaseWorkflowTest {
         return workflow;
     }
 
-    // Every expression that reads a secret, in any case and wherever it is written (a comment-like
-    // line in a block value is still evaluated), belongs to a step after the gates step: the
-    // nearest line above it at step indentation or less is that step's "- " line. A workflow- or
-    // job-level env would reach the gates step too.
+    // Every line that names secrets, in any case and wherever it is written (a comment-like line
+    // in a block value is still evaluated, and an expression may span lines), belongs to a step
+    // after the gates step: the nearest line above it at step indentation or less is that step's
+    // "- " line. A workflow- or job-level env would reach the gates step too. A line-based check:
+    // it guards against mistakes, not a maintainer set on hiding a secret in YAML.
     private static void assertSecretsOnlyAfterTheGates(String file) throws IOException {
         final List<String> raw = Files.readAllLines(new File("../.github/workflows/" + file).toPath(), StandardCharsets.UTF_8);
         int gates = -1;
@@ -123,10 +124,8 @@ public class ReleaseWorkflowTest {
             if (raw.get(i).trim().equals(GATES_STEP)) gates = i;
         }
         assertTrue(file + " does not call " + GATES_SCRIPT, gates >= 0);
-        final java.util.regex.Pattern secret = java.util.regex.Pattern.compile(
-                "\\$\\{\\{[^}]*secrets", java.util.regex.Pattern.CASE_INSENSITIVE);
         for (int i = 0; i < raw.size(); i++) {
-            if (!secret.matcher(raw.get(i)).find()) continue;
+            if (!raw.get(i).toLowerCase(java.util.Locale.ROOT).contains("secrets")) continue;
             int owner = i;
             while (owner >= 0) {
                 final String line = raw.get(owner);

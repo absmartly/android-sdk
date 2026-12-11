@@ -42,7 +42,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: .github/scripts/artifact-gates.sh
 
-      # Same secrets as the Java SDK release: SECRET_FILE_DATA is the base64-encoded private key
+      # Same credentials as the Java SDK release: SECRET_FILE_DATA is the base64-encoded private key
       # and GPG_PASSWORD its passphrase.
       - name: Import signing key
         id: gpg
