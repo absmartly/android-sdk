@@ -38,7 +38,9 @@ jobs:
             "platforms;android-36" "build-tools;36.0.0"
 
       - name: Artifact gates
-        uses: ./.github/actions/artifact-gates
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .github/scripts/artifact-gates.sh
 
       - name: Upload test reports
         if: always()

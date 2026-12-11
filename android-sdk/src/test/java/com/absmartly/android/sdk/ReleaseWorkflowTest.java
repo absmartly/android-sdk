@@ -12,19 +12,19 @@ import java.util.List;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Pins the artifact gates: one composite action runs them all unconditionally, and the PR and
- * release workflows both run it unconditionally, the release workflow before it imports any
- * credential.
+ * Pins the artifact gates: one shared script runs them all and stops at the first failure, and
+ * the PR and release workflows both call it unconditionally before any credential is imported.
  */
 public class ReleaseWorkflowTest {
-    private static final String GATES_STEP = "uses: ./.github/actions/artifact-gates";
+    private static final String GATES_SCRIPT = ".github/scripts/artifact-gates.sh";
+    private static final String GATES_STEP = "run: " + GATES_SCRIPT;
     private static final String[] GATES = {
             "check_cross_sdk_scenarios.py", ":android-sdk:test", ":android-sdk:lint",
             ":android-sdk:assembleRelease", ":android-sdk:checkConsumerProguardRules",
             ":android-sdk:assembleDebugAndroidTest",
     };
 
-    // The file without its comment lines, so a commented-out step does not count.
+    // The file without its comment lines, so a commented-out step or gate does not count.
     private static List<String> lines(String path) throws IOException {
         final List<String> lines = new ArrayList<>();
         for (final String line : Files.readAllLines(new File("../" + path).toPath(), StandardCharsets.UTF_8)) {
@@ -40,10 +40,12 @@ public class ReleaseWorkflowTest {
         return -1;
     }
 
-    // The lines from the start of the workflow to the end of the step that runs the gates.
+    // The lines from the start of the workflow to the end of the step that calls the gates.
     private static List<String> upToTheGates(String file, List<String> lines) {
         final int gates = firstLine(lines, GATES_STEP);
-        assertTrue(file + " does not run the gates", gates >= 0);
+        assertTrue(file + " does not call " + GATES_SCRIPT, gates >= 0);
+        assertTrue(file + " ignores the result of " + GATES_SCRIPT,
+                lines.get(gates).trim().equals(GATES_STEP));
         int end = gates + 1;
         // The step ends where a line is no longer indented under it (a blank line, a comment or
         // the next step).
@@ -69,49 +71,50 @@ public class ReleaseWorkflowTest {
         return false;
     }
 
-    // Neither an "if" key nor continue-on-error, which could skip a gate or ignore its failure.
-    private static void assertUnconditional(String file, List<String> lines) {
-        for (final String line : lines) {
+    // The workflow calls the gates unconditionally, and nothing before them reads a secret.
+    private static List<String> assertCallsTheGatesBeforeTheCredentials(String file) throws IOException {
+        final List<String> workflow = lines(".github/workflows/" + file);
+        final List<String> beforeGates = upToTheGates(file, workflow);
+        for (final String line : beforeGates) {
             assertTrue(file + " is conditional: " + line, !isCondition(line));
             assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
         }
+        assertTrue(file + " reads a credential before the gates", firstLine(beforeGates, "secrets.") < 0);
+        return workflow;
     }
 
     @Test
-    public void theGatesActionRunsEveryGateUnconditionally() throws IOException {
-        final List<String> action = lines(".github/actions/artifact-gates/action.yml");
-        assertUnconditional("artifact-gates", action);
-        // Each gate is one command whose exit status is the step's: no "||", ";", "&" or "exit",
-        // and no shell option that ignores a failure.
-        for (final String line : action) {
-            final String key = line.trim();
-            if (!key.startsWith("run:")) continue;
-            final String command = key.substring("run:".length()).trim();
-            assertTrue("artifact-gates ignores a failure: " + line, command.matches("[\\w./:\\- ]+")
-                    && !command.contains("exit"));
+    public void theGatesScriptRunsEveryGateAndStopsAtTheFirstFailure() throws IOException {
+        assertTrue(GATES_SCRIPT + " is not executable", new File("../" + GATES_SCRIPT).canExecute());
+        final List<String> script = lines(GATES_SCRIPT);
+        assertTrue(GATES_SCRIPT + " does not stop at a failure", firstLine(script, "set -euo pipefail") >= 0);
+        // Nothing turns a failed gate into a success or skips the gates after it.
+        for (final String line : script) {
+            for (final String escape : new String[] {"||", "&", ";", "exit", "return", "trap", "set +", "if "}) {
+                assertTrue(GATES_SCRIPT + " ignores a failure: " + line, !line.contains(escape));
+            }
         }
-        assertTrue("artifact-gates changes the shell", firstLine(action, "set +e") < 0);
         for (final String gate : GATES) {
-            assertTrue("artifact-gates does not run " + gate, firstLine(action, gate) >= 0);
+            assertTrue(GATES_SCRIPT + " does not run " + gate, firstLine(script, gate) >= 0);
         }
     }
 
     @Test
-    public void thePrWorkflowRunsTheGates() throws IOException {
-        assertUnconditional("android-ci.yml", upToTheGates("android-ci.yml", lines(".github/workflows/android-ci.yml")));
+    public void thePrWorkflowCallsTheGatesBeforeAnyCredential() throws IOException {
+        assertCallsTheGatesBeforeTheCredentials("android-ci.yml");
     }
 
     @Test
-    public void thePublishWorkflowRunsTheGatesBeforeTheCredentials() throws IOException {
-        final List<String> publish = lines(".github/workflows/publish.yml");
-        final List<String> beforeGates = upToTheGates("publish.yml", publish);
-        assertUnconditional("publish.yml", beforeGates);
+    public void thePublishWorkflowCallsTheGatesBeforeTheCredentialImport() throws IOException {
+        final List<String> publish = assertCallsTheGatesBeforeTheCredentials("publish.yml");
+        final int gates = firstLine(publish, GATES_STEP);
+        final int signingKey = firstLine(publish, "SECRET_FILE_DATA");
+        final int publication = firstLine(publish, "publishReleasePublicationToSonatypeRepository");
+        assertTrue("publish.yml imports no signing key", signingKey >= 0);
+        assertTrue("publish.yml publishes nothing", publication >= 0);
+        assertTrue("publish.yml imports the signing key before the gates", gates < signingKey && gates < publication);
         // Nor may the signing or the publication run when a gate failed.
         assertTrue("publish.yml may sign after a failure", !stepIsConditional(publish, "Import signing key"));
         assertTrue("publish.yml may publish after a failure", !stepIsConditional(publish, "Publish release"));
-        assertTrue("publish.yml imports the signing key before the gates", firstLine(beforeGates, "secrets.") < 0);
-        assertTrue("publish.yml imports no signing key", firstLine(publish, "SECRET_FILE_DATA") >= beforeGates.size());
-        assertTrue("publish.yml publishes nothing",
-                firstLine(publish, "publishReleasePublicationToSonatypeRepository") >= beforeGates.size());
     }
 }
