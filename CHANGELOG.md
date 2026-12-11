@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (2026-12-11)
 
 The Android SDK has never been published: `com.absmartly.sdk:android-sdk` is not on Maven Central and the repository has no tags. The version is taken from the release tag (`v<version>`, see `.github/workflows/publish.yml`). The intended first tag is `v1.0.0`. After it, a release that changes behaviour customers can see gets a new minor version, with its notes in a new section here; released sections are not rewritten.
 
