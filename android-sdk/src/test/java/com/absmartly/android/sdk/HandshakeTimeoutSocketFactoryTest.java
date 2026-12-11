@@ -226,7 +226,7 @@ public class HandshakeTimeoutSocketFactoryTest {
                 return new javax.net.ssl.HttpsURLConnection(url) {
                     @Override
                     public void connect() throws IOException {
-                        // As the platform does: layer TLS, handshake, return.
+                        // As the platform does.
                         final SSLSocket socket = (SSLSocket) getSSLSocketFactory()
                                 .createSocket(new Socket(), url.getHost(), 443, true);
                         socket.startHandshake();
@@ -237,7 +237,6 @@ public class HandshakeTimeoutSocketFactoryTest {
 
                     @Override
                     public int getResponseCode() {
-                        // The read starts here: the timeout must already be cleared.
                         assertEquals("the read would time out at the handshake timeout",
                                 0, delegate.socket.getSoTimeout());
                         return 204;

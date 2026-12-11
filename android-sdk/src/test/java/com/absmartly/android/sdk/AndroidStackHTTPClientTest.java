@@ -198,7 +198,6 @@ public class AndroidStackHTTPClientTest {
                 org.junit.Assert.assertTrue(url + ": " + e.getCause(), e.getCause() instanceof java.net.UnknownHostException);
             }
         }
-        // Only the redirecting requests reached the server.
         assertEquals(hosts.length, server.arrivals.size());
     }
 

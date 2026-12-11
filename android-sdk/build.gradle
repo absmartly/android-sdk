@@ -72,6 +72,8 @@ dependencies {
     testImplementation 'org.robolectric:robolectric:4.18.1'
     // The last Mockito line that runs on Java 8, matching the SDK's class version.
     testImplementation 'org.mockito:mockito-core:4.11.0'
+    // ReleaseWorkflowTest parses the workflows; the version Robolectric already brings.
+    testImplementation 'org.yaml:snakeyaml:2.7'
 
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'

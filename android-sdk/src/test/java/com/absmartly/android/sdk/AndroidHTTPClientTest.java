@@ -1482,7 +1482,6 @@ public class AndroidHTTPClientTest {
 
     @Test
     public void aRetryAfterCloseIsCancelled() throws Exception {
-        // The first attempt gets a 503 while the client closes; the retry is not sent.
         server.replies.add(Reply.of(503, "Service Unavailable", null, "").delayed(300));
         final CompletableFuture<HTTPClient.Response> future = client(DefaultHTTPClientConfig.create()
                 .setRetryInterval(2000)).get(server.url("/x"), null, null);
@@ -1548,7 +1547,6 @@ public class AndroidHTTPClientTest {
             assertTrue("close() took " + closeMs + " ms", closeMs < 1500);
             final Throwable failure = failure(future);
             assertTrue(String.valueOf(failure), failure instanceof CancellationException);
-            // The response that completes later does not turn the request into a success.
             serverThread.join(5000);
             Thread.sleep(200);
             assertTrue(future.isCompletedExceptionally());
@@ -1930,7 +1928,6 @@ public class AndroidHTTPClientTest {
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
         requests.add(http.get("http://idle.test/x", null, null));
-        // Queued by the total limit while all 200 connections are in use.
         awaitWaiting(http, 1);
         assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL, held.opened.size());
         held.answers("r0.test").release();
@@ -1966,7 +1963,6 @@ public class AndroidHTTPClientTest {
         awaitWaiting(http, 1);
         requests.add(http.get("http://b.test/waiting", null, null));
         awaitWaiting(http, 2);
-        // Answer one B request: its connection must go to B's waiter, though A's came first.
         held.answers("b.test").release();
         held.awaitOpened(2 * AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 1);
         assertEquals("b.test/waiting", held.opened.get(2 * AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE));
@@ -1996,7 +1992,6 @@ public class AndroidHTTPClientTest {
         requests.add(http.get("http://p.test/x", null, null));
         requests.add(http.get("http://q.test/x", null, null));
         awaitWaiting(http, 2);
-        // Two connections end at once: both waiters must be sent.
         held.answers("r0.test").release(2);
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL + 2);
         for (int route = 0; route < routes; ++route) {
@@ -2021,7 +2016,6 @@ public class AndroidHTTPClientTest {
             busy.add(http.get("http://a.test/busy", null, null));
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
-        // An expired waiter that has not woken yet, ahead of a live one.
         http.queueExpiredWaiterForTests("a.test");
         final CompletableFuture<HTTPClient.Response> live = http.get("http://a.test/live", null, null);
         awaitWaiting(http, 2);
@@ -2206,7 +2200,6 @@ public class AndroidHTTPClientTest {
         closer.start();
         final Throwable failure = failure(waiting);
         assertTrue(String.valueOf(failure), failure instanceof CancellationException);
-        // The busy requests finish within the grace period, and close() returns.
         held.answers("a.test").release(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE);
         for (final CompletableFuture<HTTPClient.Response> request : busy) {
             assertEquals(204, await(request).getStatusCode());
@@ -2309,7 +2302,6 @@ public class AndroidHTTPClientTest {
         final java.util.concurrent.CountDownLatch completing = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
-        // Holds the exchange, the first to complete the request, until close() has cancelled it.
         http.beforeCompleteForTests = new Runnable() {
             @Override
             public void run() {
@@ -2420,7 +2412,6 @@ public class AndroidHTTPClientTest {
         futures.add(http.get(server.url("/x"), null, null));
         issued.countDown();
         server.next();
-        // The retry's hook has cancelled the request, after its lease count went up.
         assertTrue(cancelled.await(10, TimeUnit.SECONDS));
         assertTrue(futures.get(0).isCancelled());
         Thread.sleep(300);
@@ -2450,7 +2441,6 @@ public class AndroidHTTPClientTest {
                 if (leases.incrementAndGet() != 2) {
                     return;
                 }
-                // The retry: fill the route, then cancel before this lease takes the lock.
                 try {
                     issued.await(5, TimeUnit.SECONDS);
                     for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
@@ -2536,8 +2526,12 @@ public class AndroidHTTPClientTest {
         for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
             server.next();
         }
+        final long start = System.nanoTime();
         final Throwable failure = failure(http.get(server.url("/blocked"), null, null));
+        final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         assertTrue(String.valueOf(failure), failure instanceof TimeoutException);
+        // Ended by its own timer, not when a slow request gives its connection back.
+        assertTrue("the lease timeout took " + waitedMs + " ms", waitedMs < 1000);
         for (final CompletableFuture<HTTPClient.Response> request : slow) {
             assertEquals(200, await(request).getStatusCode());
         }

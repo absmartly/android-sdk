@@ -252,21 +252,18 @@ public final class AndroidHTTPClient implements HTTPClient {
     private final URLStreamHandler handler;
     // How long close() waits for requests in progress; tests shorten it.
     long closeGraceMs = CLOSE_GRACE_MS;
-    // For tests: runs in lease() before it takes leaseLock.
+    // Test hooks, null outside tests.
     @Nullable
     volatile Runnable beforeLeaseForTests;
-    // Tests: runs on the exchange thread once a lease is granted, before the request is sent.
     @Nullable
     volatile Runnable beforeExchangeForTests;
-    // Tests: runs as a request is completed, before the once-only check.
     @Nullable
     volatile Runnable beforeCompleteForTests;
-    // Tests: runs the completions instead of the callback executor.
     @Nullable
     volatile Executor completionExecutorForTests;
     // Leased connections in total and per route, and the requests waiting for one in arrival
     // order, all guarded by leaseLock.
-    private final java.util.concurrent.locks.ReentrantLock leaseLock = new java.util.concurrent.locks.ReentrantLock();
+    private final Object leaseLock = new Object();
     private final Map<String, Integer> leases = new HashMap<>();
     private final LinkedList<Waiter> waiters = new LinkedList<>();
     private int totalLeases;
@@ -518,7 +515,6 @@ public final class AndroidHTTPClient implements HTTPClient {
             this.current = original;
         }
 
-        // The next attempt: lease a connection for the current request's route, then exchange.
         void attempt() {
             if (finished()) {
                 return;
@@ -622,7 +618,6 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
         }
 
-        // A retry sends the current request again, and its redirects start over.
         private void restart() {
             redirectCount = 0;
             redirectLocations.clear();
@@ -715,8 +710,7 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
         }
 
-        // The caller cancelled the future: the request leaves the lease queue or its retry wait,
-        // and ends.
+        // The caller cancelled the future.
         void abandon() {
             final ScheduledFuture<?> pending;
             synchronized (this) {
@@ -967,42 +961,30 @@ public final class AndroidHTTPClient implements HTTPClient {
 
     // For tests: the routes leased since the client was created.
     int routeCount() {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             return leases.size();
-        } finally {
-            leaseLock.unlock();
         }
     }
 
     // For tests: the requests waiting for a connection.
     int waitingCount() {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             return waiters.size();
-        } finally {
-            leaseLock.unlock();
         }
     }
 
     // For tests: queues a waiter on the http route of host whose deadline has passed and whose
     // timeout has not fired yet.
     void queueExpiredWaiterForTests(String host) {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             waiters.add(new Waiter("http://" + host + ":80", null, System.nanoTime() - 1));
-        } finally {
-            leaseLock.unlock();
         }
     }
 
     // For tests: the connections leased now.
     int leasedCount() {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             return totalLeases;
-        } finally {
-            leaseLock.unlock();
         }
     }
 
@@ -1046,84 +1028,59 @@ public final class AndroidHTTPClient implements HTTPClient {
     // nothing from the total and holds no thread. It gives up after the connection request timeout
     // (none when it is 0); the failure is not retried.
     private void lease(String route, Call call) {
-        final Waiter waiter;
         boolean refused = false;
         boolean abandoned = false;
+        boolean queued = false;
         final Runnable hook = beforeLeaseForTests;
         if (hook != null) {
             hook.run();
         }
         // close() may have dropped the waiters since attempt() checked: refuse under the lock.
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             if (closed) {
-                waiter = null;
                 refused = true;
             } else if (call.future.isCancelled()) {
                 // Cancelled since attempt() checked; abandon() takes this lock, so either it
                 // removes the waiter queued here or the cancellation is seen here.
-                waiter = null;
                 abandoned = true;
-            } else if (tryLease(route)) {
-                waiter = null;
-            } else {
-                waiter = new Waiter(route, call, connectionRequestTimeoutMs == 0 ? Long.MAX_VALUE
+            } else if (!tryLease(route)) {
+                final Waiter waiter = new Waiter(route, call, connectionRequestTimeoutMs == 0 ? Long.MAX_VALUE
                         : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectionRequestTimeoutMs));
-                waiters.add(waiter);
+                if (connectionRequestTimeoutMs != 0) {
+                    try {
+                        waiter.timeout = scheduler.schedule(new Runnable() {
+                            @Override
+                            public void run() {
+                                timeOut(waiter);
+                            }
+                        }, connectionRequestTimeoutMs, TimeUnit.MILLISECONDS);
+                    } catch (RejectedExecutionException e) {
+                        // Defensive: close() drops the waiters under this lock before it
+                        // shuts the scheduler down, so a client still open here is not rejected.
+                        refused = true;
+                    }
+                }
+                if (!refused) {
+                    waiters.add(waiter);
+                    queued = true;
+                }
             }
-        } finally {
-            leaseLock.unlock();
         }
         if (refused) {
             call.fail(new CancellationException("Request execution cancelled"));
-            return;
-        }
-        if (abandoned) {
+        } else if (abandoned) {
             call.finished();
-            return;
-        }
-        if (waiter == null) {
+        } else if (!queued) {
             dispatch(route, call);
-            return;
-        }
-        if (connectionRequestTimeoutMs == 0) {
-            return;
-        }
-        boolean timeoutRejected = false;
-        leaseLock.lock();
-        try {
-            // Not yet granted or dropped: arm the timeout.
-            if (waiters.contains(waiter)) {
-                try {
-                    waiter.timeout = scheduler.schedule(new Runnable() {
-                        @Override
-                        public void run() {
-                            timeOut(waiter);
-                        }
-                    }, connectionRequestTimeoutMs, TimeUnit.MILLISECONDS);
-                } catch (RejectedExecutionException e) {
-                    // close() shut the scheduler down after it dropped the waiters.
-                    waiters.remove(waiter);
-                    timeoutRejected = true;
-                }
-            }
-        } finally {
-            leaseLock.unlock();
-        }
-        if (timeoutRejected) {
-            call.fail(new CancellationException("Request execution cancelled"));
         }
     }
 
     private void timeOut(Waiter waiter) {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             if (!waiters.remove(waiter)) {
                 // Granted or dropped first.
                 return;
             }
-        } finally {
-            leaseLock.unlock();
         }
         if (waiter.call != null) {
             waiter.call.fail(connectionRequestTimeout());
@@ -1148,13 +1105,10 @@ public final class AndroidHTTPClient implements HTTPClient {
     private void release(String route) {
         final List<Waiter> granted = new ArrayList<>();
         final List<Waiter> expired = new ArrayList<>();
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             leases.put(route, leases.get(route) - 1);
             totalLeases--;
             grantWaiters(granted, expired);
-        } finally {
-            leaseLock.unlock();
         }
         for (final Waiter waiter : expired) {
             if (waiter.call != null) {
@@ -1202,7 +1156,6 @@ public final class AndroidHTTPClient implements HTTPClient {
                 }
             });
         } catch (RejectedExecutionException e) {
-            // close() shut the executor down.
             release(route);
             call.fail(new CancellationException("Request execution cancelled"));
         }
@@ -1210,8 +1163,7 @@ public final class AndroidHTTPClient implements HTTPClient {
 
     // A request whose future the caller cancelled leaves the queue without a lease.
     private void removeWaiter(Call call) {
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
                 final Waiter waiter = pending.next();
                 if (waiter.call == call) {
@@ -1219,23 +1171,18 @@ public final class AndroidHTTPClient implements HTTPClient {
                     waiter.stopTimeout();
                 }
             }
-        } finally {
-            leaseLock.unlock();
         }
     }
 
     // close(): the requests waiting for a connection are not sent.
     private void dropWaiters() {
         final List<Waiter> dropped;
-        leaseLock.lock();
-        try {
+        synchronized (leaseLock) {
             dropped = new ArrayList<>(waiters);
             waiters.clear();
             for (final Waiter waiter : dropped) {
                 waiter.stopTimeout();
             }
-        } finally {
-            leaseLock.unlock();
         }
         for (final Waiter waiter : dropped) {
             if (waiter.call != null) {
