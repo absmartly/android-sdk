@@ -71,32 +71,95 @@ public class ReleaseWorkflowTest {
         return false;
     }
 
-    // The workflow calls the gates unconditionally, and nothing before them reads a secret.
+    // The jobs of a workflow: the keys indented two spaces under "jobs:".
+    private static List<String> jobs(List<String> workflow) {
+        final List<String> jobs = new ArrayList<>();
+        boolean inJobs = false;
+        for (final String line : workflow) {
+            if (!line.startsWith(" ") && !line.trim().isEmpty()) inJobs = line.startsWith("jobs:");
+            else if (inJobs && line.matches("  [A-Za-z0-9_-]+:\\s*")) jobs.add(line.trim());
+        }
+        return jobs;
+    }
+
+    // The workflow is one job that calls the gates unconditionally, with its default shell, and
+    // nothing before them reads a secret. Steps of one job run in order, so every later step runs
+    // only after the gates passed.
     private static List<String> assertCallsTheGatesBeforeTheCredentials(String file) throws IOException {
         final List<String> workflow = lines(".github/workflows/" + file);
+        assertTrue(file + " has other jobs, which do not wait for the gates: " + jobs(workflow), jobs(workflow).size() == 1);
         final List<String> beforeGates = upToTheGates(file, workflow);
         for (final String line : beforeGates) {
             assertTrue(file + " is conditional: " + line, !isCondition(line));
             assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
+            assertTrue(file + " reads a credential before the gates: " + line, !line.matches(".*secrets\\s*[.\\[].*"));
         }
-        assertTrue(file + " reads a credential before the gates", firstLine(beforeGates, "secrets.") < 0);
+        // Nor does a shell other than the default run the script.
+        for (final String line : beforeGates) {
+            assertTrue(file + " changes the shell: " + line, !line.trim().startsWith("shell:"));
+        }
+        assertTrue(file + " changes the default shell", firstLine(workflow, "defaults:") < 0);
         return workflow;
     }
 
+    // Runs a copy of the gates script with stub gradlew and python3 that log their arguments and
+    // fail on the gate whose command contains failOn; returns the exit status and the log.
+    private static String[] runGates(File work, String failOn) throws Exception {
+        final File root = new File(work, failOn.isEmpty() ? "pass" : failOn.replace(':', '_'));
+        final File scripts = new File(root, ".github/scripts");
+        final File bin = new File(root, "bin");
+        assertTrue(scripts.mkdirs() && bin.mkdirs());
+        final File script = new File(scripts, "artifact-gates.sh");
+        Files.copy(new File("../" + GATES_SCRIPT).toPath(), script.toPath());
+        assertTrue(script.setExecutable(true));
+        final File log = new File(root, "gates.log");
+        final String stub = "#!/bin/sh\necho \"$*\" >> '" + log.getAbsolutePath() + "'\n"
+                + "case \"$*\" in *\"$FAIL_ON\"*) [ -n \"$FAIL_ON\" ] && exit 3;; esac\nexit 0\n";
+        for (final File file : new File[] {new File(root, "gradlew"), new File(bin, "python3")}) {
+            Files.write(file.toPath(), stub.getBytes(StandardCharsets.UTF_8));
+            assertTrue(file.setExecutable(true));
+        }
+        final ProcessBuilder builder = new ProcessBuilder(script.getAbsolutePath()).directory(work)
+                .redirectErrorStream(true).redirectOutput(new File(root, "out.log"));
+        builder.environment().put("PATH", bin.getAbsolutePath() + File.pathSeparator + System.getenv("PATH"));
+        builder.environment().put("FAIL_ON", failOn);
+        final int status = builder.start().waitFor();
+        final String calls = log.exists() ? new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8) : "";
+        return new String[] {String.valueOf(status), calls};
+    }
+
+    // The script runs every gate in order when they pass, and fails at the first gate that fails,
+    // running none after it.
     @Test
-    public void theGatesScriptRunsEveryGateAndStopsAtTheFirstFailure() throws IOException {
+    public void theGatesScriptRunsEveryGateAndStopsAtTheFirstFailure() throws Exception {
         assertTrue(GATES_SCRIPT + " is not executable", new File("../" + GATES_SCRIPT).canExecute());
-        final List<String> script = lines(GATES_SCRIPT);
-        assertTrue(GATES_SCRIPT + " does not stop at a failure", firstLine(script, "set -euo pipefail") >= 0);
-        // Nothing turns a failed gate into a success or skips the gates after it.
-        for (final String line : script) {
-            for (final String escape : new String[] {"||", "&", ";", "exit", "return", "trap", "set +", "if "}) {
-                assertTrue(GATES_SCRIPT + " ignores a failure: " + line, !line.contains(escape));
+        final File work = Files.createTempDirectory("artifact-gates").toFile();
+        final String[] passed = runGates(work, "");
+        assertTrue("the gates failed with stubs that pass: " + passed[1], passed[0].equals("0"));
+        int last = -1;
+        for (final String gate : GATES) {
+            final int at = passed[1].indexOf(gate);
+            assertTrue(GATES_SCRIPT + " does not run " + gate + " in order: " + passed[1], at > last);
+            last = at;
+        }
+        for (int failing = 0; failing < GATES.length; failing++) {
+            final String[] failed = runGates(work, GATES[failing]);
+            assertTrue(GATES_SCRIPT + " succeeds when " + GATES[failing] + " fails", !failed[0].equals("0"));
+            for (int after = failing + 1; after < GATES.length; after++) {
+                // A gate in the same command as the failing one (checkConsumerProguardRules with
+                // assembleRelease) is not a gate after it.
+                final boolean sameCommand = failed[1].contains(GATES[failing]) && lineOf(failed[1], GATES[failing]).contains(GATES[after]);
+                assertTrue(GATES_SCRIPT + " runs " + GATES[after] + " after " + GATES[failing] + " failed",
+                        sameCommand || !failed[1].contains(GATES[after]));
             }
         }
-        for (final String gate : GATES) {
-            assertTrue(GATES_SCRIPT + " does not run " + gate, firstLine(script, gate) >= 0);
+    }
+
+    private static String lineOf(String text, String part) {
+        for (final String line : text.split("\n")) {
+            if (line.contains(part)) return line;
         }
+        return "";
     }
 
     @Test

@@ -94,6 +94,10 @@ import javax.net.ssl.SSLSocketFactory;
  *   always does; Android does when the connection was a reused one), and the retry loop counts
  *   that as one attempt. Apache does not resend on its own. A PUT or POST is never resent by the
  *   platform.</li>
+ *   <li>Cancelling a returned future by the caller ends the request: a request waiting for a
+ *   connection or for a retry is not sent, and one in progress is not sent again. core-api's
+ *   {@code DefaultHTTPClient} does not pass the cancellation on to Apache, which completes the
+ *   request. The SDK itself never cancels these futures.</li>
  *   <li>A final response whose Content-Type names an unsupported charset fails at once with that
  *   exception. Apache sends the request again up to the retry limit and then never completes
  *   it. As in Apache, the Content-Type of a response that is retried or redirected is not
@@ -251,6 +255,9 @@ public final class AndroidHTTPClient implements HTTPClient {
     // For tests: runs in lease() before it takes leaseLock.
     @Nullable
     volatile Runnable beforeLeaseForTests;
+    // Tests: runs on the exchange thread once a lease is granted, before the request is sent.
+    @Nullable
+    volatile Runnable beforeExchangeForTests;
     // Tests: runs as a request is completed, before the once-only check.
     @Nullable
     volatile Runnable beforeCompleteForTests;
@@ -457,8 +464,8 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
             calls.add(call);
         }
-        // As Apache's cancellable: a future the caller cancels gives up its place in the lease
-        // queue or its retry wait at once.
+        // A future the caller cancels gives up its place in the lease queue or its retry wait at
+        // once (core-api's DefaultHTTPClient does not pass a cancellation on to Apache).
         call.future.whenComplete(new java.util.function.BiConsumer<Response, Throwable>() {
             @Override
             public void accept(Response response, Throwable failure) {
@@ -532,6 +539,10 @@ public final class AndroidHTTPClient implements HTTPClient {
 
         // Runs on an exchange thread once the lease for route is granted.
         void exchange(String route) {
+            final Runnable hook = beforeExchangeForTests;
+            if (hook != null) {
+                hook.run();
+            }
             if (finished()) {
                 release(route);
                 return;

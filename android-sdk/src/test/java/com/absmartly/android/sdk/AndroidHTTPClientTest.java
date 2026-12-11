@@ -2368,8 +2368,7 @@ public class AndroidHTTPClientTest {
         assertTrue("close() took " + closeMs + " ms", closeMs < 3000);
     }
 
-    // As Apache's pool cancels a pending lease, a request waiting for a connection whose future
-    // the caller cancels leaves the queue at once: it is never sent and does not hold the
+    // A request waiting for a connection whose future the caller cancels leaves the queue at once: it is never sent and does not hold the
     // requests behind it.
     @Test
     public void aWaitingRequestCancelledByTheCallerLeavesTheQueue() throws Exception {
@@ -2428,6 +2427,86 @@ public class AndroidHTTPClientTest {
         assertEquals(1, server.arrivals.size());
         assertEquals(0, http.leasedCount());
         assertEquals(0, http.waitingCount());
+    }
+
+    // A request whose retry reaches the lease of a full route just as the caller cancels it,
+    // after its last check and before it would queue, is not queued behind the route's requests.
+    @Test
+    public void aRequestCancelledAsItsRetryQueuesForAFullRouteIsNotQueued() throws Exception {
+        server.replies.add(Reply.of(503, "Service Unavailable", null, ""));
+        for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+            server.replies.add(Reply.of(200, "OK", null, "").delayed(1500));
+        }
+        final AndroidHTTPClient http = client(DefaultHTTPClientConfig.create().setMaxRetries(1).setRetryInterval(10)
+                .setConnectionRequestTimeout(0));
+        final List<CompletableFuture<HTTPClient.Response>> futures =
+                Collections.synchronizedList(new ArrayList<CompletableFuture<HTTPClient.Response>>());
+        final AtomicInteger leases = new AtomicInteger();
+        final java.util.concurrent.CountDownLatch issued = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch cancelled = new java.util.concurrent.CountDownLatch(1);
+        http.beforeLeaseForTests = new Runnable() {
+            @Override
+            public void run() {
+                if (leases.incrementAndGet() != 2) {
+                    return;
+                }
+                // The retry: fill the route, then cancel before this lease takes the lock.
+                try {
+                    issued.await(5, TimeUnit.SECONDS);
+                    for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
+                        futures.add(http.get(server.url("/busy"), null, null));
+                    }
+                    final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (http.leasedCount() < AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE && System.nanoTime() < until) {
+                        Thread.sleep(1);
+                    }
+                } catch (InterruptedException ignored) {
+                }
+                futures.get(0).cancel(true);
+                cancelled.countDown();
+            }
+        };
+        futures.add(http.get(server.url("/x"), null, null));
+        issued.countDown();
+        assertTrue(cancelled.await(10, TimeUnit.SECONDS));
+        Thread.sleep(100);
+        assertTrue(futures.get(0).isCancelled());
+        assertEquals(0, http.waitingCount());
+        for (final CompletableFuture<HTTPClient.Response> busy : futures.subList(1, futures.size())) {
+            assertEquals(200, await(busy).getStatusCode());
+        }
+        assertEquals(AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE + 1, server.arrivals.size());
+    }
+
+    // A request whose future the caller cancels after its lease was granted, before it is sent,
+    // is not sent, and its lease is given back.
+    @Test
+    public void aRequestCancelledAfterItsLeaseIsGrantedIsNotSent() throws Exception {
+        final HeldConnections held = new HeldConnections();
+        final AndroidHTTPClient http = heldClient(held, 0);
+        final List<CompletableFuture<HTTPClient.Response>> futures =
+                Collections.synchronizedList(new ArrayList<CompletableFuture<HTTPClient.Response>>());
+        final java.util.concurrent.CountDownLatch issued = new java.util.concurrent.CountDownLatch(1);
+        http.beforeExchangeForTests = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    issued.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                futures.get(0).cancel(true);
+            }
+        };
+        futures.add(http.get("http://a.test/x", null, null));
+        issued.countDown();
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while ((!futures.get(0).isDone() || http.leasedCount() != 0) && System.nanoTime() < until) {
+            Thread.sleep(5);
+        }
+        assertTrue(futures.get(0).isCancelled());
+        Thread.sleep(200);
+        assertEquals(0, held.opened.size());
+        assertEquals(0, http.leasedCount());
     }
 
     // Every lease is given back: more requests than the total limit, one after another, all get a
