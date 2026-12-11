@@ -102,7 +102,15 @@ public class ReleaseWorkflowTest {
         for (final String line : beforeGates) {
             assertTrue(file + " is conditional: " + line, !isCondition(line));
             assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
-            assertTrue(file + " reads a credential before the gates: " + line, !line.contains("secrets"));
+            assertTrue(file + " reads a credential before the gates: " + line,
+                    !line.toLowerCase(java.util.Locale.ROOT).contains("secrets"));
+        }
+        // A workflow- or job-level env reaches every step, the gates included: secrets go only in
+        // the env of the steps after the gates (indented under a step, deeper than a job's keys).
+        for (final String line : workflow) {
+            if (line.toLowerCase(java.util.Locale.ROOT).contains("secrets") && !line.trim().startsWith("#")) {
+                assertTrue(file + " reads a credential outside a step: " + line, line.startsWith("          "));
+            }
         }
         // Nor does a shell other than the default run the script.
         for (final String line : beforeGates) {

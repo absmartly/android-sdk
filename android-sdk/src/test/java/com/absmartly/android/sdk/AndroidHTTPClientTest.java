@@ -2403,6 +2403,7 @@ public class AndroidHTTPClientTest {
                 Collections.synchronizedList(new ArrayList<CompletableFuture<HTTPClient.Response>>());
         final AtomicInteger leases = new AtomicInteger();
         final java.util.concurrent.CountDownLatch issued = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch cancelled = new java.util.concurrent.CountDownLatch(1);
         http.beforeLeaseForTests = new Runnable() {
             @Override
             public void run() {
@@ -2412,16 +2413,15 @@ public class AndroidHTTPClientTest {
                     } catch (InterruptedException ignored) {
                     }
                     futures.get(0).cancel(true);
+                    cancelled.countDown();
                 }
             }
         };
         futures.add(http.get(server.url("/x"), null, null));
         issued.countDown();
         server.next();
-        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (leases.get() < 2 && System.nanoTime() < until) {
-            Thread.sleep(5);
-        }
+        // The retry's hook has cancelled the request, after its lease count went up.
+        assertTrue(cancelled.await(10, TimeUnit.SECONDS));
         assertTrue(futures.get(0).isCancelled());
         Thread.sleep(300);
         assertEquals(1, server.arrivals.size());
