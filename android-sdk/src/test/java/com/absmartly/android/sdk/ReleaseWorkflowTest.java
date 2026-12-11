@@ -102,22 +102,42 @@ public class ReleaseWorkflowTest {
         for (final String line : beforeGates) {
             assertTrue(file + " is conditional: " + line, !isCondition(line));
             assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
-            assertTrue(file + " reads a credential before the gates: " + line,
-                    !line.toLowerCase(java.util.Locale.ROOT).contains("secrets"));
         }
-        // A workflow- or job-level env reaches every step, the gates included: secrets go only in
-        // the env of the steps after the gates (indented under a step, deeper than a job's keys).
-        for (final String line : workflow) {
-            if (line.toLowerCase(java.util.Locale.ROOT).contains("secrets") && !line.trim().startsWith("#")) {
-                assertTrue(file + " reads a credential outside a step: " + line, line.startsWith("          "));
-            }
-        }
+        assertSecretsOnlyAfterTheGates(file);
         // Nor does a shell other than the default run the script.
         for (final String line : beforeGates) {
             assertTrue(file + " changes the shell: " + line, !line.trim().startsWith("shell:"));
         }
         assertTrue(file + " changes the default shell", firstLine(workflow, "defaults:") < 0);
         return workflow;
+    }
+
+    // Every expression that reads a secret, in any case and wherever it is written (a comment-like
+    // line in a block value is still evaluated), belongs to a step after the gates step: the
+    // nearest line above it at step indentation or less is that step's "- " line. A workflow- or
+    // job-level env would reach the gates step too.
+    private static void assertSecretsOnlyAfterTheGates(String file) throws IOException {
+        final List<String> raw = Files.readAllLines(new File("../.github/workflows/" + file).toPath(), StandardCharsets.UTF_8);
+        int gates = -1;
+        for (int i = 0; i < raw.size(); i++) {
+            if (raw.get(i).trim().equals(GATES_STEP)) gates = i;
+        }
+        assertTrue(file + " does not call " + GATES_SCRIPT, gates >= 0);
+        final java.util.regex.Pattern secret = java.util.regex.Pattern.compile(
+                "\\$\\{\\{[^}]*secrets", java.util.regex.Pattern.CASE_INSENSITIVE);
+        for (int i = 0; i < raw.size(); i++) {
+            if (!secret.matcher(raw.get(i)).find()) continue;
+            int owner = i;
+            while (owner >= 0) {
+                final String line = raw.get(owner);
+                final String key = line.trim();
+                final int indent = line.length() - line.replaceFirst("^ +", "").length();
+                if (!key.isEmpty() && !key.startsWith("#") && indent <= 6) break;
+                owner--;
+            }
+            assertTrue(file + " reads a credential outside a step after the gates: " + raw.get(i),
+                    owner > gates && raw.get(owner).startsWith("      - "));
+        }
     }
 
     // Runs a copy of the gates script with stub gradlew and python3 that log their arguments and
