@@ -20,9 +20,9 @@ gate() {
 }
 
 gate "Check the vendored cross-SDK scenarios" python3 -I .github/scripts/check_cross_sdk_scenarios.py
-gate "Run unit tests" ./gradlew "${version[@]}" :android-sdk:test --no-daemon --stacktrace
-gate "Run Android lint" ./gradlew "${version[@]}" :android-sdk:lint --no-daemon --stacktrace
+gate "Run unit tests" ./gradlew ${version[@]+"${version[@]}"} :android-sdk:test --no-daemon --stacktrace
+gate "Run Android lint" ./gradlew ${version[@]+"${version[@]}"} :android-sdk:lint --no-daemon --stacktrace
 gate "Assemble release and check its consumer R8 rules" \
-  ./gradlew "${version[@]}" :android-sdk:assembleRelease :android-sdk:checkConsumerProguardRules --no-daemon --stacktrace
+  ./gradlew ${version[@]+"${version[@]}"} :android-sdk:assembleRelease :android-sdk:checkConsumerProguardRules --no-daemon --stacktrace
 # No emulator runs the instrumented test; this checks that its APK still packages.
-gate "Assemble instrumented test APK" ./gradlew "${version[@]}" :android-sdk:assembleDebugAndroidTest --no-daemon --stacktrace
+gate "Assemble instrumented test APK" ./gradlew ${version[@]+"${version[@]}"} :android-sdk:assembleDebugAndroidTest --no-daemon --stacktrace

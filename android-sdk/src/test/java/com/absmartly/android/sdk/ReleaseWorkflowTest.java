@@ -149,11 +149,40 @@ public class ReleaseWorkflowTest {
         final String setVersion = steps.get(versions).get("run").toString();
         assertTrue("publish.yml does not take VERSION_NAME from the tag: " + setVersion,
                 setVersion.contains("${GITHUB_REF_NAME#v}") && setVersion.contains("VERSION_NAME=$version"));
+        for (final String tag : new String[] {"v1.0.0", "v1.0.0-rc.1", "1.0.0", "v", "vv1.0", "v1.0", "v1.0.0-SNAPSHOT"}) {
+            final boolean release = tag.equals("v1.0.0") || tag.equals("v1.0.0-rc.1");
+            assertEquals("publish.yml " + (release ? "rejects" : "accepts") + " the tag " + tag,
+                    release ? tag.substring(1) : null, releaseVersion(setVersion, tag));
+        }
         final String publish = steps.get(publication).get("run").toString();
         assertTrue("publish.yml publishes another version than the gates build: " + publish,
                 publish.contains("-PVERSION_NAME=\"$VERSION_NAME\"")
                         && !java.util.regex.Pattern.compile("(^|[^-\\w])(export\\s+)?VERSION_NAME=", java.util.regex.Pattern.MULTILINE)
                                 .matcher(publish.replace("-PVERSION_NAME=", "")).find());
+    }
+
+    // Runs the release version step for a tag; returns the VERSION_NAME it exports, or null if it
+    // fails.
+    private static String releaseVersion(String script, String tag) {
+        try {
+            final File env = File.createTempFile("github-env", null);
+            final File out = File.createTempFile("release-version", null);
+            try {
+                final ProcessBuilder builder = new ProcessBuilder("bash", "-eo", "pipefail", "-c", script)
+                        .redirectErrorStream(true).redirectOutput(out);
+                builder.environment().put("GITHUB_REF_NAME", tag);
+                builder.environment().put("GITHUB_ENV", env.getAbsolutePath());
+                if (builder.start().waitFor() != 0) return null;
+                for (final String line : Files.readAllLines(env.toPath(), StandardCharsets.UTF_8)) {
+                    if (line.startsWith("VERSION_NAME=")) return line.substring("VERSION_NAME=".length());
+                }
+                return null;
+            } finally {
+                assertTrue(env.delete() && out.delete());
+            }
+        } catch (IOException | InterruptedException e) {
+            throw new AssertionError(e);
+        }
     }
 
     // Runs a copy of the gates script with stub gradlew and python3 that log their arguments and
