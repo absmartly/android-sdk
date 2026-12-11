@@ -18,6 +18,15 @@ import static org.junit.Assert.assertTrue;
 public class ReleaseWorkflowTest {
     private static final String GATES_SCRIPT = ".github/scripts/artifact-gates.sh";
     private static final String GATES_STEP = "run: " + GATES_SCRIPT;
+    // The exact command of each gate, as the stubs log their arguments: no task excluded or run
+    // dry. The assembleRelease command also runs checkConsumerProguardRules.
+    private static final String[] COMMANDS = {
+            "-I .github/scripts/check_cross_sdk_scenarios.py",
+            ":android-sdk:test --no-daemon --stacktrace",
+            ":android-sdk:lint --no-daemon --stacktrace",
+            ":android-sdk:assembleRelease :android-sdk:checkConsumerProguardRules --no-daemon --stacktrace",
+            ":android-sdk:assembleDebugAndroidTest --no-daemon --stacktrace",
+    };
     private static final String[] GATES = {
             "check_cross_sdk_scenarios.py", ":android-sdk:test", ":android-sdk:lint",
             ":android-sdk:assembleRelease", ":android-sdk:checkConsumerProguardRules",
@@ -71,13 +80,14 @@ public class ReleaseWorkflowTest {
         return false;
     }
 
-    // The jobs of a workflow: the keys indented two spaces under "jobs:".
+    // The jobs of a workflow: the keys indented two spaces under "jobs:", quoted or not, with or
+    // without a trailing comment.
     private static List<String> jobs(List<String> workflow) {
         final List<String> jobs = new ArrayList<>();
         boolean inJobs = false;
         for (final String line : workflow) {
             if (!line.startsWith(" ") && !line.trim().isEmpty()) inJobs = line.startsWith("jobs:");
-            else if (inJobs && line.matches("  [A-Za-z0-9_-]+:\\s*")) jobs.add(line.trim());
+            else if (inJobs && line.matches("  [^\\s#].*")) jobs.add(line.trim());
         }
         return jobs;
     }
@@ -92,7 +102,7 @@ public class ReleaseWorkflowTest {
         for (final String line : beforeGates) {
             assertTrue(file + " is conditional: " + line, !isCondition(line));
             assertTrue(file + " ignores a failure: " + line, !line.contains("continue-on-error"));
-            assertTrue(file + " reads a credential before the gates: " + line, !line.matches(".*secrets\\s*[.\\[].*"));
+            assertTrue(file + " reads a credential before the gates: " + line, !line.contains("secrets"));
         }
         // Nor does a shell other than the default run the script.
         for (final String line : beforeGates) {
@@ -134,8 +144,29 @@ public class ReleaseWorkflowTest {
     public void theGatesScriptRunsEveryGateAndStopsAtTheFirstFailure() throws Exception {
         assertTrue(GATES_SCRIPT + " is not executable", new File("../" + GATES_SCRIPT).canExecute());
         final File work = Files.createTempDirectory("artifact-gates").toFile();
+        try {
+            assertGates(work);
+        } finally {
+            delete(work);
+        }
+    }
+
+    private static void delete(File file) {
+        final File[] children = file.listFiles();
+        if (children != null) {
+            for (final File child : children) delete(child);
+        }
+        assertTrue("cannot delete " + file, file.delete());
+    }
+
+    private static void assertGates(File work) throws Exception {
         final String[] passed = runGates(work, "");
         assertTrue("the gates failed with stubs that pass: " + passed[1], passed[0].equals("0"));
+        final String[] calls = passed[1].split("\n");
+        assertTrue(GATES_SCRIPT + " runs other commands than the gates: " + passed[1], calls.length == COMMANDS.length);
+        for (int i = 0; i < COMMANDS.length; i++) {
+            assertTrue(GATES_SCRIPT + " runs " + calls[i] + " instead of " + COMMANDS[i], calls[i].equals(COMMANDS[i]));
+        }
         int last = -1;
         for (final String gate : GATES) {
             final int at = passed[1].indexOf(gate);

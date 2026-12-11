@@ -2368,8 +2368,8 @@ public class AndroidHTTPClientTest {
         assertTrue("close() took " + closeMs + " ms", closeMs < 3000);
     }
 
-    // A request waiting for a connection whose future the caller cancels leaves the queue at once: it is never sent and does not hold the
-    // requests behind it.
+    // A request waiting for a connection whose future the caller cancels leaves the queue at
+    // once: it is never sent and does not hold the requests behind it.
     @Test
     public void aWaitingRequestCancelledByTheCallerLeavesTheQueue() throws Exception {
         final HeldConnections held = new HeldConnections();
