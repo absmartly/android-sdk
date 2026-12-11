@@ -35,6 +35,16 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" "build-tools;36.0.0"
 
+      # The tag without its "v": the gates build this version and the release publishes it.
+      - name: Release version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ -z "$version" ] || [ "$version" = "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not v<version>"
+            exit 1
+          fi
+          echo "VERSION_NAME=$version" >> "$GITHUB_ENV"
+
       # The artifact gates of the PR workflow, before any credential is imported, so a tag
       # publishes only an AAR that CI would accept.
       - name: Artifact gates
@@ -67,7 +77,6 @@ jobs:
           SIGNING_GNUPG_KEY_NAME: ${{ steps.gpg.outputs.fingerprint }}
           SIGNING_GNUPG_PASSPHRASE: ${{ secrets.GPG_PASSWORD }}
         run: |
-          VERSION_NAME="${GITHUB_REF_NAME#v}"
           ./gradlew -PVERSION_NAME="$VERSION_NAME" -Psigning.gnupg.executable=gpg \
             :android-sdk:publishReleasePublicationToSonatypeRepository \
             closeAndReleaseSonatypeStagingRepository \

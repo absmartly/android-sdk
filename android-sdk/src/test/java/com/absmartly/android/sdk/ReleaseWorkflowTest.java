@@ -15,7 +15,6 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -133,12 +132,34 @@ public class ReleaseWorkflowTest {
         // Nor may the signing or the publication run when a gate failed.
         assertFalse("publish.yml may sign after a failure", isConditional(steps.get(signing)));
         assertFalse("publish.yml may publish after a failure", isConditional(steps.get(publication)));
+        // The gates build the version that is published: one step sets VERSION_NAME from the tag
+        // for the rest of the job, before the gates, and nothing else sets or changes it.
+        int versions = -1;
+        for (int i = 0; i < steps.size(); i++) {
+            final String step = new Yaml().dump(steps.get(i));
+            if (step.contains("GITHUB_ENV") && step.contains("VERSION_NAME")) {
+                assertEquals("publish.yml sets VERSION_NAME more than once", -1, versions);
+                versions = i;
+            }
+            final Object env = steps.get(i).get("env");
+            assertFalse("publish.yml overrides VERSION_NAME in a step: " + steps.get(i),
+                    env instanceof Map && ((Map<String, Object>) env).containsKey("VERSION_NAME"));
+        }
+        assertTrue("publish.yml does not set VERSION_NAME before the gates", versions >= 0 && versions < gates);
+        final String setVersion = steps.get(versions).get("run").toString();
+        assertTrue("publish.yml does not take VERSION_NAME from the tag: " + setVersion,
+                setVersion.contains("${GITHUB_REF_NAME#v}") && setVersion.contains("VERSION_NAME=$version"));
+        final String publish = steps.get(publication).get("run").toString();
+        assertTrue("publish.yml publishes another version than the gates build: " + publish,
+                publish.contains("-PVERSION_NAME=\"$VERSION_NAME\"")
+                        && !java.util.regex.Pattern.compile("(^|[^-\\w])(export\\s+)?VERSION_NAME=", java.util.regex.Pattern.MULTILINE)
+                                .matcher(publish.replace("-PVERSION_NAME=", "")).find());
     }
 
     // Runs a copy of the gates script with stub gradlew and python3 that log their arguments and
     // fail on the command failOn; returns the exit status and the logged commands.
-    private static Object[] runGates(File work, int failOn) throws Exception {
-        final File root = new File(work, String.valueOf(failOn));
+    private static Object[] runGates(File work, int failOn, String version) throws Exception {
+        final File root = new File(work, failOn + (version == null ? "" : "-" + version));
         final File scripts = new File(root, ".github/scripts");
         final File bin = new File(root, "bin");
         assertTrue(scripts.mkdirs() && bin.mkdirs());
@@ -155,31 +176,42 @@ public class ReleaseWorkflowTest {
         final ProcessBuilder builder = new ProcessBuilder(script.getAbsolutePath()).directory(work)
                 .redirectErrorStream(true).redirectOutput(new File(root, "out.log"));
         builder.environment().put("PATH", bin.getAbsolutePath() + File.pathSeparator + System.getenv("PATH"));
-        builder.environment().put("FAIL_ON", failOn < 0 ? "" : COMMANDS[failOn]);
+        builder.environment().remove("VERSION_NAME");
+        if (version != null) builder.environment().put("VERSION_NAME", version);
+        builder.environment().put("FAIL_ON", failOn < 0 ? "" : expected(version).get(failOn));
         final int status = builder.start().waitFor();
         final List<String> calls = log.exists() ? Files.readAllLines(log.toPath(), StandardCharsets.UTF_8)
                 : Arrays.<String>asList();
         return new Object[] {status, calls};
     }
 
-    // The script runs every gate's exact command in order when they pass, and fails at the first
-    // gate that fails, running none after it.
+    // Each gate's command as the script runs it, given VERSION_NAME or not: every Gradle gate
+    // builds that version.
+    private static List<String> expected(String version) {
+        final List<String> commands = new java.util.ArrayList<>();
+        for (final String command : COMMANDS) {
+            commands.add(version == null || !command.startsWith(":") ? command : "-PVERSION_NAME=" + version + " " + command);
+        }
+        return commands;
+    }
+
+    // The script runs every gate's exact command in order when they pass, with the release
+    // version when one is given, and fails at the first gate that fails, running none after it.
     @Test
-    @SuppressWarnings("unchecked")
     public void theGatesScriptRunsEveryGateAndStopsAtTheFirstFailure() throws Exception {
         assertTrue(GATES_SCRIPT + " is not executable", new File(root(), GATES_SCRIPT).canExecute());
         final File work = Files.createTempDirectory("artifact-gates").toFile();
         try {
-            for (int failOn = -1; failOn < COMMANDS.length; failOn++) {
-                final Object[] run = runGates(work, failOn);
-                final List<String> expected = Arrays.asList(COMMANDS).subList(0, failOn < 0 ? COMMANDS.length : failOn + 1);
-                assertEquals(GATES_SCRIPT + " ran other commands" + (failOn < 0 ? "" : " when " + COMMANDS[failOn] + " failed"),
-                        expected, run[1]);
-                if (failOn < 0) {
-                    assertEquals("the gates failed with stubs that pass", 0, run[0]);
-                } else {
-                    assertNotNull(run[0]);
-                    assertTrue(GATES_SCRIPT + " succeeds when " + COMMANDS[failOn] + " fails", (Integer) run[0] != 0);
+            for (final String version : new String[] {null, "1.2.3"}) {
+                final List<String> commands = expected(version);
+                for (int failOn = -1; failOn < commands.size(); failOn++) {
+                    final Object[] run = runGates(work, failOn, version);
+                    final String when = (version == null ? "" : " for " + version)
+                            + (failOn < 0 ? "" : " when " + commands.get(failOn) + " failed");
+                    assertEquals(GATES_SCRIPT + " ran other commands" + when,
+                            commands.subList(0, failOn < 0 ? commands.size() : failOn + 1), run[1]);
+                    assertTrue(GATES_SCRIPT + (failOn < 0 ? " failed with stubs that pass" : " succeeded") + when,
+                            failOn < 0 == ((Integer) run[0] == 0));
                 }
             }
         } finally {

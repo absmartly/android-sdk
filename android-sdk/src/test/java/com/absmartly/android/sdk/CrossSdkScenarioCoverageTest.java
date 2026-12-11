@@ -23,7 +23,6 @@ import static org.junit.Assert.assertTrue;
  * resources, or a capability marked unsupported, fails here instead of passing with fewer scenarios.
  */
 public class CrossSdkScenarioCoverageTest {
-    // Found through the test resources rather than the working directory.
     private static File fixtures() throws URISyntaxException {
         final URL directory = CrossSdkScenarioCoverageTest.class.getClassLoader().getResource("cross-sdk");
         assertNotNull("cross-sdk test resources", directory);

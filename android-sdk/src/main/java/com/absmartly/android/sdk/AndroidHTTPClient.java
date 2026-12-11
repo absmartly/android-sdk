@@ -151,7 +151,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         return new AndroidHTTPClient(config, handler, null);
     }
 
-    // For tests: also use this TLS socket factory instead of the one built from the configuration.
+    // For tests.
     @NonNull
     static AndroidHTTPClient create(@NonNull DefaultHTTPClientConfig config, @Nullable URLStreamHandler handler,
             @Nullable SSLSocketFactory sslSocketFactory) {
@@ -699,7 +699,6 @@ public final class AndroidHTTPClient implements HTTPClient {
             complete(null, failure);
         }
 
-        // close(): a request waiting for a retry is not sent again.
         void cancelRetry() {
             final ScheduledFuture<?> pending;
             synchronized (this) {
@@ -710,7 +709,6 @@ public final class AndroidHTTPClient implements HTTPClient {
             }
         }
 
-        // The caller cancelled the future.
         void abandon() {
             final ScheduledFuture<?> pending;
             synchronized (this) {
@@ -966,7 +964,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // For tests: the requests waiting for a connection.
+    // For tests.
     int waitingCount() {
         synchronized (leaseLock) {
             return waiters.size();
@@ -981,14 +979,14 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // For tests: the connections leased now.
+    // For tests.
     int leasedCount() {
         synchronized (leaseLock) {
             return totalLeases;
         }
     }
 
-    // For tests: the threads the exchanges run on, idle ones included.
+    // For tests: idle threads included.
     int exchangeThreads() {
         return executor.getPoolSize();
     }
@@ -1000,7 +998,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         final Call call;
         // System.nanoTime() after which the waiter gives up; Long.MAX_VALUE without a timeout.
         final long deadline;
-        // The task that ends the wait at the deadline; guarded by leaseLock.
+        // Guarded by leaseLock.
         @Nullable
         ScheduledFuture<?> timeout;
 
@@ -1145,8 +1143,7 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // Runs the exchange of a request that holds a lease for route. Only a shut-down executor
-    // rejects it.
+    // Only a shut-down executor rejects it.
     private void dispatch(final String route, final Call call) {
         try {
             executor.execute(new Runnable() {
@@ -1161,7 +1158,6 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // A request whose future the caller cancelled leaves the queue without a lease.
     private void removeWaiter(Call call) {
         synchronized (leaseLock) {
             for (final java.util.Iterator<Waiter> pending = waiters.iterator(); pending.hasNext(); ) {
@@ -1174,7 +1170,6 @@ public final class AndroidHTTPClient implements HTTPClient {
         }
     }
 
-    // close(): the requests waiting for a connection are not sent.
     private void dropWaiters() {
         final List<Waiter> dropped;
         synchronized (leaseLock) {

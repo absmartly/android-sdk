@@ -662,7 +662,7 @@ public class AndroidHTTPClientTest {
         assertEquals(1, connectionsForThreeGets(client(DefaultHTTPClientConfig.create())));
     }
 
-    // Serves "ok" keep-alive and returns how many connections three GETs took.
+    // Serves "ok" keep-alive.
     static int connectionsForThreeGets(HTTPClient http) throws Exception {
         final ServerSocket keepAlive = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         final AtomicInteger accepted = new AtomicInteger();
@@ -1142,8 +1142,6 @@ public class AndroidHTTPClientTest {
             final String url = "https://127.0.0.1:" + tls.getLocalPort() + "/x";
             assertEquals(200, await(http.get(url, null, null)).getStatusCode());
             assertEquals(200, await(http.get(url, null, null)).getStatusCode());
-            // The second GET went out on the kept-alive first connection, which dropped it, and was
-            // resent on a second one.
             assertEquals(1, dropped.get());
             assertEquals(2, connections.get());
         } finally {
@@ -1226,7 +1224,6 @@ public class AndroidHTTPClientTest {
         acceptor.start();
     }
 
-    // A provider whose TLS context trusts the test certificate.
     static Provider trustingProvider() throws Exception {
         final javax.net.ssl.TrustManagerFactory trustManagers = javax.net.ssl.TrustManagerFactory.getInstance(
                 javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
@@ -1608,7 +1605,6 @@ public class AndroidHTTPClientTest {
         acceptor.setDaemon(true);
         acceptor.start();
         try {
-            // 20 requests hold the stalled route's connections and 200 more wait for it.
             final List<CompletableFuture<HTTPClient.Response>> waiting = new ArrayList<>();
             for (int i = 0; i < AndroidHTTPClient.MAX_CONNECTIONS_TOTAL + AndroidHTTPClient.MAX_CONNECTIONS_PER_ROUTE; ++i) {
                 waiting.add(http.get("http://127.0.0.1:" + stalled.getLocalPort() + "/x", null, null));
@@ -1870,7 +1866,6 @@ public class AndroidHTTPClientTest {
         }
     }
 
-    // Waits until the client has this many requests queued for a connection.
     static void awaitWaiting(AndroidHTTPClient http, int count) throws InterruptedException {
         final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (http.waitingCount() != count && System.nanoTime() < until) {
@@ -1988,7 +1983,7 @@ public class AndroidHTTPClientTest {
             }
         }
         held.awaitOpened(AndroidHTTPClient.MAX_CONNECTIONS_TOTAL);
-        // Waiters on two idle routes, held by the total only.
+        // Held by the total only.
         requests.add(http.get("http://p.test/x", null, null));
         requests.add(http.get("http://q.test/x", null, null));
         awaitWaiting(http, 2);
